@@ -490,6 +490,11 @@ struct Line {
     bottom: f32,
     left: f32,
     bold: bool,
+    /// Cỡ chữ từng ký tự (không tính khoảng trắng) — cỡ dòng = cỡ CHIẾM ĐA SỐ,
+    /// không phải cỡ lớn nhất (1 ký hiệu toán/chữ hoa trang trí làm phình cả dòng).
+    sizes: Vec<f32>,
+    /// Số dòng vật lý đã gộp (tiêu đề xuống dòng).
+    merged: usize,
 }
 
 fn page_lines(page: &PdfPage) -> Vec<Line> {
@@ -526,12 +531,12 @@ fn page_lines(page: &PdfPage) -> Vec<Line> {
             if let Some(l) = cur.take() {
                 lines.push(l);
             }
-            cur = Some(Line { text: String::new(), size, top: bt, bottom: bb, left: bl, bold });
+            cur = Some(Line { text: String::new(), size, top: bt, bottom: bb, left: bl, bold, sizes: Vec::new(), merged: 1 });
         }
         let l = cur.as_mut().unwrap();
         l.text.push(c);
         if !c.is_whitespace() {
-            l.size = l.size.max(size);
+            l.sizes.push(size);
             l.bold &= bold;
         }
         l.top = l.top.max(bt);
@@ -544,6 +549,14 @@ fn page_lines(page: &PdfPage) -> Vec<Line> {
     }
     for l in &mut lines {
         l.text = l.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Cỡ chiếm đa số (làm tròn 0.5pt); hoà → lấy cỡ lớn hơn.
+        let mut hist: HashMap<i32, usize> = HashMap::new();
+        for s in &l.sizes {
+            *hist.entry((s * 2.0).round() as i32).or_default() += 1;
+        }
+        if let Some((k, _)) = hist.iter().max_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0))) {
+            l.size = *k as f32 / 2.0;
+        }
     }
     lines.retain(|l| !l.text.is_empty());
     lines
@@ -592,11 +605,20 @@ pub fn auto_bookmarks_from_headings(
                 last.text.push(' ');
                 last.text.push_str(&l.text);
                 last.bottom = l.bottom;
+                last.merged += 1;
                 continue;
             }
         }
         heads.push((p, l));
     }
+    // Khối nhiều dòng / quá dài = đoạn văn in cỡ lớn (vd ghi chú bản quyền đầu bài
+    // báo), không phải tiêu đề. Chữ lặp lại ≥3 lần = nhãn trong hình/đầu trang.
+    heads.retain(|(_, l)| l.merged <= 3 && l.text.chars().count() <= 200);
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (_, l) in &heads {
+        *seen.entry(l.text.to_lowercase()).or_default() += 1;
+    }
+    heads.retain(|(_, l)| seen.get(&l.text.to_lowercase()).copied().unwrap_or(0) < 3);
     // Cấp theo cỡ chữ: các cỡ phân biệt (≥ 1pt) giảm dần; dư thì dồn vào cấp cuối.
     let mut sizes: Vec<f32> = Vec::new();
     let mut s_sorted: Vec<f32> = heads.iter().map(|(_, l)| l.size).collect();

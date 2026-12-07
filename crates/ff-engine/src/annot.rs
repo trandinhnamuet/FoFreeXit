@@ -465,7 +465,15 @@ pub(crate) fn embed_type0_font(doc: &mut LoDoc, font_bytes: &[u8], used_text: &s
     // Độ rộng (1000 units/em) cho mọi glyph thực sự dùng tới, kể cả dấu cách và
     // ký tự '?' (dự phòng khi thiếu glyph) — đủ để mọi Tj trong AP stream khớp.
     let mut widths: BTreeMap<u16, i64> = BTreeMap::new();
+    // GID → Unicode cho /ToUnicode: thiếu nó chữ vẽ đúng nhưng copy/tìm/trích ra
+    // rác (Identity-H chỉ có mã glyph) — vd trang bìa báo cáo so sánh, FreeText.
+    let mut uni: BTreeMap<u16, char> = BTreeMap::new();
     for ch in used_text.chars().chain([' ', '?']) {
+        if let Some(g) = face.glyph_index(ch) {
+            if !ch.is_control() {
+                uni.entry(g.0).or_insert(ch);
+            }
+        }
         let gid = face
             .glyph_index(ch)
             .unwrap_or_else(|| face.glyph_index('?').unwrap_or(ttf_parser::GlyphId(0)));
@@ -532,6 +540,11 @@ pub(crate) fn embed_type0_font(doc: &mut LoDoc, font_bytes: &[u8], used_text: &s
     font0.set("BaseFont", LoObj::Name(b"ArialMT-Identity-H".to_vec()));
     font0.set("Encoding", LoObj::Name(b"Identity-H".to_vec()));
     font0.set("DescendantFonts", LoObj::Array(vec![LoObj::Reference(cidfont_id)]));
+    let tu_id = doc.add_object(LoObj::Stream(lopdf::Stream::new(
+        Dictionary::new(),
+        crate::create::to_unicode_cmap(&uni),
+    )));
+    font0.set("ToUnicode", LoObj::Reference(tu_id));
     Ok(doc.add_object(LoObj::Dictionary(font0)))
 }
 
@@ -789,6 +802,19 @@ fn build_text_annot(
             );
             d.set("Contents", contents);
             d.set("F", LoObj::Integer(4));
+            // /DS (default style, chuẩn PDF cho FreeText): lưu đậm/nghiêng/gạch chân
+            // để khi SỬA chú thích (dựng lại AP) không mất định dạng.
+            let ds = format!(
+                "font: {}{}{:.1}pt Helvetica; color: #{:02X}{:02X}{:02X}{}",
+                if spec.italic { "italic " } else { "" },
+                if spec.bold { "bold " } else { "" },
+                spec.font_size,
+                spec.color[0],
+                spec.color[1],
+                spec.color[2],
+                if spec.underline { "; text-decoration: underline" } else { "" },
+            );
+            d.set("DS", LoObj::String(ds.into_bytes(), StringFormat::Literal));
 
             // Mọi FreeText (ASCII lẫn Unicode) dùng AP stream tự dựng từ font hệ
             // thống thật — đo độ rộng glyph chính xác nên word-wrap & underline

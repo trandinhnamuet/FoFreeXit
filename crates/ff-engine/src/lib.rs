@@ -141,13 +141,43 @@ pub(crate) fn pdfium_msg(e: &pdfium_render::prelude::PdfiumError) -> String {
     }
 }
 
+/// Chuỗi lỗi hiển thị cho người dùng: thay dạng Debug thô của pdfium-render
+/// (`PdfiumLibraryInternalError(⏎ FormatError,⏎)`, `IoError(Os { … })`)
+/// bằng câu dễ hiểu, GIỮ từ khoá gốc trong ngoặc (UI dựa vào "PasswordError",
+/// "NotFound" để phân loại lỗi), gộp khoảng trắng/xuống dòng.
+pub(crate) fn humanize(msg: &str) -> String {
+    use std::sync::OnceLock;
+    static INTERNAL: OnceLock<regex::Regex> = OnceLock::new();
+    static IO: OnceLock<regex::Regex> = OnceLock::new();
+    let internal = INTERNAL.get_or_init(|| regex::Regex::new(r"PdfiumLibraryInternalError\(\s*(\w+),?\s*\)").unwrap());
+    let io = IO.get_or_init(|| regex::Regex::new(r"(?s)IoError\(\s*Os\s*\{.*?kind:\s*(\w+).*?\}\s*,?\s*\)").unwrap());
+    let friendly = |code: &str| -> String {
+        let text = match code {
+            "PasswordError" => "tệp được bảo vệ bằng mật khẩu hoặc mật khẩu không đúng",
+            "FormatError" => "tệp PDF hỏng hoặc không đúng định dạng",
+            "FileError" => "không đọc được tệp",
+            "SecurityError" => "tệp dùng kiểu mã hoá không được hỗ trợ",
+            "PageError" => "trang bị lỗi",
+            "NotFound" => "không tìm thấy tệp",
+            "PermissionDenied" => "không có quyền truy cập tệp (tệp đang mở ở ứng dụng khác?)",
+            _ => "lỗi xử lý PDF",
+        };
+        format!("{text} ({code})")
+    };
+    let s = internal.replace_all(msg, |c: &regex::Captures| friendly(&c[1]));
+    let s = io.replace_all(&s, |c: &regex::Captures| friendly(&c[1]));
+    let s = s.replace("PageIndexOutOfBounds", "số trang không hợp lệ (PageIndexOutOfBounds)");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Lỗi cấp engine.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("không tìm thấy thư viện PDFium. Đặt biến môi trường FOFREEXIT_PDFIUM_PATH trỏ tới thư mục chứa pdfium.dll, hoặc chạy `scripts/fetch-pdfium`. Chi tiết: {0}")]
     PdfiumNotFound(String),
 
-    #[error("lỗi PDFium: {0}")]
+    /// Lỗi xử lý tài liệu (PDFium/lopdf/qpdf…). Hiển thị qua [humanize].
+    #[error("{}", humanize(.0))]
     Pdfium(String),
 
     /// Lỗi OCR (Tesseract) — tách khỏi `Pdfium` để thông báo không bị gắn nhầm nhãn.
@@ -156,4 +186,29 @@ pub enum EngineError {
 
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+#[cfg(test)]
+mod humanize_tests {
+    #[test]
+    fn humanize_pdfium_debug_strings() {
+        let e = crate::EngineError::Pdfium("mở a.pdf: PdfiumLibraryInternalError(
+    FormatError,
+)".into());
+        assert_eq!(e.to_string(), "mở a.pdf: tệp PDF hỏng hoặc không đúng định dạng (FormatError)");
+        let e = crate::EngineError::Pdfium("PdfiumLibraryInternalError(
+    PasswordError,
+)".into());
+        assert!(e.to_string().contains("PasswordError"));
+        let e = crate::EngineError::Pdfium(
+            "IoError(
+    Os {
+        code: 2,
+        kind: NotFound,
+        message: \"x\",
+    },
+)".into(),
+        );
+        assert_eq!(e.to_string(), "không tìm thấy tệp (NotFound)");
+    }
 }

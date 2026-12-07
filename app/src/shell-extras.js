@@ -108,8 +108,19 @@ I18N.add("en", {
   function writeRecent(list) {
     try { localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, RECENT_MAX))); } catch (_) {}
   }
-  const samePath = (a, b) => a.toLowerCase() === b.toLowerCase(); // Windows: không phân biệt hoa/thường
+  // Windows: không phân biệt hoa/thường, "/" ≡ "\\", bỏ đoạn "x\.." (cùng 1 tệp
+  // từng hiện 2 lần: "…\app\src-tauri\..\..\corpus\a.pdf" và "…/corpus/a.pdf").
+  const normPath = (p) => {
+    const parts = [];
+    for (const seg of String(p).replace(/\//g, "\\").split("\\")) {
+      if (seg === "..") { if (parts.length > 1) parts.pop(); }
+      else if (seg !== ".") parts.push(seg);
+    }
+    return parts.join("\\");
+  };
+  const samePath = (a, b) => normPath(a).toLowerCase() === normPath(b).toLowerCase();
   function addRecent(path) {
+    path = normPath(path);
     writeRecent([path, ...readRecent().filter((p) => !samePath(p, path))]);
   }
   function removeRecent(path) {

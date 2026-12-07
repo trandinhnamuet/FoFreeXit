@@ -36,17 +36,27 @@ fn ensure_pdfium_env() {
 
 mod cmd_annot;
 
-/// PDFium DÙNG CHUNG cho cả tiến trình, khởi tạo 1 lần và không bao giờ huỷ.
+/// PDFium DÙNG CHUNG cho cả tiến trình, khởi tạo 1 lần và không bao giờ huỷ
+/// (trước đây mỗi lệnh nạp lại pdfium.dll + FPDF_InitLibrary/DestroyLibrary).
 ///
-/// Trước đây mỗi lệnh tự `bind_pdfium()`: nạp lại pdfium.dll + FPDF_InitLibrary,
-/// rồi khi drop gọi FPDF_DestroyLibrary + gỡ DLL — tốn thời gian ở MỌI lần
-/// render/tìm/mở, và 2 luồng chạy song song (render + tác vụ nền) có thể huỷ
-/// trạng thái PDFium của nhau. pdfium-render (feature `thread_safe` + `sync`)
-/// khoá từng lời gọi FFI nên dùng chung 1 instance giữa các luồng là an toàn.
+/// PDFium KHÔNG thread-safe, và feature `thread_safe` của pdfium-render KHÔNG
+/// khoá từng lời gọi FFI: nó giữ 1 khoá toàn cục từ FPDF_InitLibrary tới
+/// FPDF_DestroyLibrary (tức suốt đời 1 `Pdfium`). Instance dùng chung không bao
+/// giờ drop → khoá đó vô tác dụng, nên app tự tuần tự hoá: `pdfium()` trả về
+/// [PdfiumGuard] giữ [PDFIUM_LOCK] suốt lệnh (như trước đây mỗi lệnh giữ 1
+/// instance riêng). Thiếu khoá này, các lệnh async chạy PDFium song song trên
+/// nhiều luồng → hỏng heap / access violation (0xC0000374, 0xC0000005).
 static PDFIUM: std::sync::OnceLock<pdfium_render::prelude::Pdfium> = std::sync::OnceLock::new();
 static PDFIUM_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PDFIUM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn pdfium() -> Result<&'static pdfium_render::prelude::Pdfium, String> {
+thread_local! {
+    /// Số [PdfiumGuard] đang sống trên luồng này — `pdfium()` gọi lồng (lệnh gọi
+    /// hàm phụ cũng lấy pdfium) không tự khoá chết.
+    static PDFIUM_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn pdfium_instance() -> Result<&'static pdfium_render::prelude::Pdfium, String> {
     if let Some(p) = PDFIUM.get() {
         return Ok(p);
     }
@@ -57,6 +67,36 @@ pub(crate) fn pdfium() -> Result<&'static pdfium_render::prelude::Pdfium, String
     ensure_pdfium_env();
     let p = ff_engine::bind_pdfium().map_err(|e| e.to_string())?;
     Ok(PDFIUM.get_or_init(|| p))
+}
+
+/// Quyền dùng PDFium độc quyền cho tới khi drop (deref ra `&Pdfium`).
+pub(crate) struct PdfiumGuard {
+    pdfium: &'static pdfium_render::prelude::Pdfium,
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl std::ops::Deref for PdfiumGuard {
+    type Target = pdfium_render::prelude::Pdfium;
+    fn deref(&self) -> &Self::Target {
+        self.pdfium
+    }
+}
+
+impl Drop for PdfiumGuard {
+    fn drop(&mut self) {
+        PDFIUM_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn pdfium() -> Result<PdfiumGuard, String> {
+    let pdfium = pdfium_instance()?;
+    let lock = if PDFIUM_DEPTH.with(|d| d.get()) > 0 {
+        None
+    } else {
+        Some(PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+    };
+    PDFIUM_DEPTH.with(|d| d.set(d.get() + 1));
+    Ok(PdfiumGuard { pdfium, _lock: lock })
 }
 
 // ---- Kiểu dữ liệu trả về frontend ----
@@ -121,7 +161,7 @@ fn open_document(path: String) -> Result<DocMeta, String> {
     let p = PathBuf::from(&path);
 
     // 1 lần phân tích file cho cả kích thước trang lẫn outline.
-    let (dims, outline) = ff_engine::doc_overview(pdfium, &p, None).map_err(|e| e.to_string())?;
+    let (dims, outline) = ff_engine::doc_overview(&pdfium, &p, None).map_err(|e| e.to_string())?;
 
     Ok(DocMeta {
         page_count: dims.len() as u16,
@@ -1293,7 +1333,7 @@ fn office_convert(input: String, out_dir: String) -> Result<String, String> {
 }
 
 /// Kiểm tra công cụ ngoài (cho UI hiện trạng thái).
-#[tauri::command]
+#[tauri::command(async)]
 fn convert_tools_status() -> serde_json::Value {
     serde_json::json!({
         "tesseract": ff_engine::find_tesseract().is_ok(),
@@ -1395,8 +1435,39 @@ fn edit_flatten_to_temp(input: String, page: u16, password: Option<String>) -> R
     Ok(Some(out.to_string_lossy().into_owned()))
 }
 
-/// Dọn các file làm việc tạm của chế độ sửa (undo stack). Chỉ xoá file có tên
-/// `ff_edit_*` nằm đúng trong thư mục temp — không bao giờ đụng file người dùng.
+/// Tệp tạm app tự tạo, được phép dọn: undo stack của chế độ sửa, bản GIẢI MÃ
+/// của tệp có mật khẩu (bản rõ — không được để lại trên đĩa) và bản QPDF sửa.
+const TEMP_PREFIXES: [&str; 3] = ["ff_edit_", "ff_decrypted_", "ff_repaired_"];
+
+fn is_app_temp_pdf(name: &str) -> bool {
+    name.ends_with(".pdf") && TEMP_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Dọn bản giải mã/sửa tạm còn sót từ phiên trước (app bị tắt ngang). Chỉ xoá
+/// tệp cũ hơn 24 giờ — không đụng tệp của 1 cửa sổ FoFreeXit khác đang mở.
+fn cleanup_stale_temps() {
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("ff_decrypted_") || name.starts_with("ff_repaired_")) || !name.ends_with(".pdf") {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age > day)
+            .unwrap_or(false);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Dọn các file làm việc tạm của app (xem [TEMP_PREFIXES]). Chỉ xoá file có tên
+/// đúng tiền tố nằm đúng trong thư mục temp — không bao giờ đụng file người dùng.
 #[tauri::command]
 fn edit_cleanup(paths: Vec<String>) {
     let tmp = std::env::temp_dir();
@@ -1405,7 +1476,7 @@ fn edit_cleanup(paths: Vec<String>) {
         let name_ok = path
             .file_name()
             .and_then(|n| n.to_str())
-            .map(|n| n.starts_with("ff_edit_") && n.ends_with(".pdf"))
+            .map(is_app_temp_pdf)
             .unwrap_or(false);
         let dir_ok = path.parent().map(|d| d == tmp).unwrap_or(false);
         if name_ok && dir_ok {
@@ -1468,12 +1539,13 @@ fn main() {
                     }
                 }
             });
-            // Đăng ký Open-with ở nền — không chặn khởi động.
+            // Đăng ký Open-with + dọn tệp tạm cũ ở nền — không chặn khởi động.
             std::thread::spawn(register_open_with);
+            std::thread::spawn(cleanup_stale_temps);
             // Nạp sẵn PDFium (DLL + FPDF_InitLibrary) song song lúc WebView
             // đang khởi tạo → lệnh mở tài liệu đầu tiên không phải chờ.
             std::thread::spawn(|| {
-                let _ = pdfium();
+                let _ = pdfium_instance();
             });
             Ok(())
         })

@@ -25,8 +25,17 @@ struct KeptSegment {
     baseline: f32,
 }
 
+/// Ký tự có thuộc vùng redact không. Hộp ký tự (loose_bounds: đủ ascent/
+/// descent + advance) và vùng tìm-che đều "phình" chạm sang dòng/ký tự kề bên
+/// → chỉ chạm mép KHÔNG tính (trước đây xoá oan chữ ở dòng trên/dưới mà không
+/// có ô đen nào phủ). Phải chồng ≥50% chiều cao và ≥30% chiều rộng (của ký tự
+/// hoặc của vùng, lấy cái nhỏ hơn — vùng quét nhỏ hơn chữ vẫn xoá chữ đó).
 fn rect_hits_box(r: &Rect, b: &CharBox) -> bool {
-    r.left < b.right && b.left < r.right && r.bottom < b.top && b.bottom < r.top
+    let ov_x = r.right.min(b.right) - r.left.max(b.left);
+    let ov_y = r.top.min(b.top) - r.bottom.max(b.bottom);
+    let min_w = (b.right - b.left).min(r.right - r.left).max(0.0);
+    let min_h = (b.top - b.bottom).min(r.top - r.bottom).max(0.0);
+    ov_x > 0.0 && ov_y > 0.0 && ov_x >= 0.3 * min_w && ov_y >= 0.5 * min_h
 }
 
 fn intersection(a: &Rect, b: &Rect) -> Option<Rect> {

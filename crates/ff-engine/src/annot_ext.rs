@@ -1444,6 +1444,45 @@ fn da_font_size(da: &str) -> Option<f32> {
     toks.iter().position(|t| *t == "Tf").and_then(|p| p.checked_sub(1)).and_then(|p| toks[p].parse().ok())
 }
 
+/// Đậm/nghiêng/gạch chân của FreeText có sẵn: /DS (app ghi khi tạo) → tên font
+/// Type1 trong /DA (HeBO/HeBo/HeOb) → cờ bold/italic của font nhúng trong /DR.
+fn freetext_style(doc: &LoDoc, id: ObjectId) -> (bool, bool, bool) {
+    let Ok(d) = doc.get_dictionary(id) else { return (false, false, false) };
+    if let Some(ds) = dict_text(doc, d, b"DS") {
+        let l = ds.to_ascii_lowercase();
+        return (l.contains("bold"), l.contains("italic") || l.contains("oblique"), l.contains("underline"));
+    }
+    let da = dict_text(doc, d, b"DA").unwrap_or_default();
+    let font = da.split_whitespace().find(|t| t.starts_with('/')).unwrap_or("").to_string();
+    match font.as_str() {
+        "/HeBO" => return (true, true, false),
+        "/HeBo" => return (true, false, false),
+        "/HeOb" => return (false, true, false),
+        _ => {}
+    }
+    // Font nhúng (Type0 → CIDFont → FontDescriptor → FontFile2).
+    let name = font.trim_start_matches('/').as_bytes().to_vec();
+    let get = |o: &LoObj| deref(doc, o).clone();
+    let font_dict = d
+        .get(b"DR")
+        .ok()
+        .map(get)
+        .and_then(|dr| dr.as_dict().ok().and_then(|dr| dr.get(b"Font").ok()).map(get))
+        .and_then(|fs| fs.as_dict().ok().and_then(|fs| fs.get(&name).ok()).map(get));
+    let file = font_dict
+        .and_then(|f| f.as_dict().ok().and_then(|f| f.get(b"DescendantFonts").ok()).map(get))
+        .and_then(|a| a.as_array().ok().and_then(|a| a.first()).map(get))
+        .and_then(|c| c.as_dict().ok().and_then(|c| c.get(b"FontDescriptor").ok()).map(get))
+        .and_then(|fd| fd.as_dict().ok().and_then(|fd| fd.get(b"FontFile2").ok()).map(get));
+    if let Some(LoObj::Stream(s)) = file {
+        let data = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+        if let Ok(face) = ttf_parser::Face::parse(&data, 0) {
+            return (face.is_bold(), face.is_italic() || face.is_oblique(), false);
+        }
+    }
+    (false, false, false)
+}
+
 /// Dựng lại AP của FreeText (nội dung/màu/khung đổi) bằng font Unicode hệ thống.
 fn regen_freetext(doc: &mut LoDoc, id: ObjectId) -> Result<(), EngineError> {
     let (rect, contents, color, fs) = {
@@ -1459,7 +1498,8 @@ fn regen_freetext(doc: &mut LoDoc, id: ObjectId) -> Result<(), EngineError> {
             .unwrap_or([0, 0, 0]);
         (rect, dict_text(doc, d, b"Contents").unwrap_or_default(), color, da_font_size(&da).unwrap_or(12.0))
     };
-    let Some(bytes) = find_font_bytes(false, false) else { return Ok(()) };
+    let (bold, italic, underline) = freetext_style(doc, id);
+    let Some(bytes) = find_font_bytes(bold, italic) else { return Ok(()) };
     let font0 = embed_type0_font(doc, &bytes, &contents)?;
     let spec = AnnotSpec {
         kind: AnnotKind::FreeText,
@@ -1469,9 +1509,9 @@ fn regen_freetext(doc: &mut LoDoc, id: ObjectId) -> Result<(), EngineError> {
         color: [color[0], color[1], color[2], 255],
         contents: Some(contents),
         font_size: fs,
-        bold: false,
-        italic: false,
-        underline: false,
+        bold,
+        italic,
+        underline,
     };
     let ap_id = build_unicode_ap(doc, &spec, font0, &bytes)?;
     // AP FreeText của annot.rs có BBox gốc 0,0 — Matrix đơn vị, ánh xạ vào Rect.

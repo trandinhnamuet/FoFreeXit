@@ -182,6 +182,10 @@
       if (closing) return;
       if (!confirmDiscardChanges()) return; // đã bị Rust chặn → cửa sổ ở lại
       closing = true;
+      // Bản giải mã/sửa tạm của tài liệu đang mở (bản RÕ của tệp có mật khẩu).
+      if (state.tempPath) {
+        try { await window.__TAURI__.core.invoke("edit_cleanup", { paths: [state.tempPath] }); } catch (_) {}
+      }
       try {
         await appWin.destroy();
       } catch (_) {

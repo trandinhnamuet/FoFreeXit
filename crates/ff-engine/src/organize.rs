@@ -82,6 +82,12 @@ pub fn build_document(
             "plan rỗng — tài liệu phải có ít nhất 1 trang".into(),
         ));
     }
+    if let Some(e) = plan.iter().find(|e| e.rotation_delta.rem_euclid(90) != 0) {
+        return Err(EngineError::Pdfium(format!(
+            "góc xoay {}° không hợp lệ — phải là bội số của 90",
+            e.rotation_delta
+        )));
+    }
 
     // Mở mỗi file nguồn đúng 1 lần, dùng lại cho mọi khe trỏ tới nó.
     let mut cache: HashMap<PathBuf, PdfDocument> = HashMap::new();
@@ -150,7 +156,391 @@ pub fn build_document(
 
     dest.save_to_file(output)
         .map_err(|e| EngineError::Pdfium(format!("lưu file: {}", crate::pdfium_msg(&e))))?;
+    drop(dest);
+    drop(cache);
+
+    // FPDF_ImportPages chỉ copy TRANG: bookmark, form (/AcroForm) và named
+    // destination nằm ở catalog nên bị mất → xoay 1 trang rồi Lưu từng làm mất
+    // toàn bộ bookmark/ô form. Ghép lại ở tầng object (best-effort: lỗi ở bước
+    // này không được làm hỏng tệp đã dựng).
+    if let Err(e) = carry_over_structure(main_input, plan, output) {
+        eprintln!("organize: không giữ được bookmark/form: {e}");
+    }
     Ok(())
+}
+
+/// Copy sâu 1 object từ `src` sang `dst` (cấp ObjectId mới, nhớ ánh xạ để object
+/// dùng chung chỉ copy 1 lần).
+fn import_obj(
+    src: &lopdf::Document,
+    dst: &mut lopdf::Document,
+    o: &lopdf::Object,
+    map: &mut HashMap<lopdf::ObjectId, lopdf::ObjectId>,
+) -> lopdf::Object {
+    use lopdf::Object;
+    match o {
+        Object::Reference(id) => {
+            if let Some(n) = map.get(id) {
+                return Object::Reference(*n);
+            }
+            let Ok(target) = src.get_object(*id) else { return Object::Null };
+            // Tham chiếu tới TRANG chưa ánh xạ (vd /P của widget không theo sang)
+            // → bỏ, tránh kéo cả trang/cây trang nguồn vào tệp đích.
+            if let Ok(d) = target.as_dict() {
+                if d.has_type(b"Page") || d.has_type(b"Pages") {
+                    return Object::Null;
+                }
+            }
+            let target = target.clone();
+            let new_id = dst.new_object_id();
+            map.insert(*id, new_id);
+            let copied = import_obj(src, dst, &target, map);
+            dst.objects.insert(new_id, copied);
+            Object::Reference(new_id)
+        }
+        Object::Array(a) => Object::Array(a.iter().map(|x| import_obj(src, dst, x, map)).collect()),
+        Object::Dictionary(d) => Object::Dictionary(import_dict(src, dst, d, map)),
+        Object::Stream(s) => {
+            let mut ns = s.clone();
+            ns.dict = import_dict(src, dst, &s.dict, map);
+            Object::Stream(ns)
+        }
+        other => other.clone(),
+    }
+}
+
+fn import_dict(
+    src: &lopdf::Document,
+    dst: &mut lopdf::Document,
+    d: &lopdf::Dictionary,
+    map: &mut HashMap<lopdf::ObjectId, lopdf::ObjectId>,
+) -> lopdf::Dictionary {
+    let mut nd = lopdf::Dictionary::new();
+    for (k, v) in d.iter() {
+        nd.set(k.clone(), import_obj(src, dst, v, map));
+    }
+    nd
+}
+
+/// Bookmark trỏ trang đã bị bỏ: giữ nếu còn con/URI (không còn đích), bỏ nếu không.
+fn remap_outline(items: Vec<crate::Bookmark>, pages: &HashMap<u32, u32>) -> Vec<crate::Bookmark> {
+    items
+        .into_iter()
+        .filter_map(|mut b| {
+            b.children = remap_outline(std::mem::take(&mut b.children), pages);
+            match b.page_index {
+                Some(p) => match pages.get(&p) {
+                    Some(&d) => {
+                        b.page_index = Some(d);
+                        Some(b)
+                    }
+                    None if b.children.is_empty() && b.uri.is_none() => None,
+                    None => {
+                        b.page_index = None;
+                        Some(b)
+                    }
+                },
+                None => Some(b),
+            }
+        })
+        .collect()
+}
+
+/// Widget đích ↔ widget nguồn ghép theo vị trí trong /Annots (PDFium giữ thứ
+/// tự); field cha được copy từ nguồn với /Kids chỉ còn widget có trong tệp đích.
+/// Trả true nếu có sửa.
+fn reattach_field_parents(
+    src: &lopdf::Document,
+    out: &mut lopdf::Document,
+    pairs: &[(u32, usize)],
+    out_pages: &[lopdf::ObjectId],
+) -> bool {
+    use lopdf::Object;
+    use std::collections::HashSet;
+    let src_pages = src.get_pages();
+    let mut map: HashMap<lopdf::ObjectId, lopdf::ObjectId> = HashMap::new();
+    let mut widgets: HashSet<lopdf::ObjectId> = HashSet::new();
+    let mut todo: Vec<(lopdf::ObjectId, lopdf::ObjectId)> = Vec::new();
+    for &(si, di) in pairs {
+        let (Some(&sp), Some(&op)) = (src_pages.get(&(si + 1)), out_pages.get(di)) else { continue };
+        map.entry(sp).or_insert(op);
+        let sa = crate::pdfobj::page_annots_raw(src, sp);
+        let oa = crate::pdfobj::page_annots_raw(out, op);
+        if sa.len() != oa.len() {
+            continue; // không chắc ghép đúng → không đụng tới
+        }
+        for (s_ref, o_ref) in sa.iter().zip(oa.iter()) {
+            let (Ok(sid), Ok(oid)) = (s_ref.as_reference(), o_ref.as_reference()) else { continue };
+            let Some(parent) = src
+                .get_dictionary(sid)
+                .ok()
+                .and_then(|d| d.get(b"Parent").ok())
+                .and_then(|o| o.as_reference().ok())
+            else {
+                continue;
+            };
+            map.entry(sid).or_insert(oid);
+            widgets.insert(sid);
+            todo.push((oid, parent));
+        }
+    }
+    if todo.is_empty() {
+        return false;
+    }
+    for (oid, sp) in todo {
+        let np = import_field(src, out, sp, &mut map, &widgets);
+        if let Ok(d) = out.get_object_mut(oid).and_then(Object::as_dict_mut) {
+            d.set("Parent", Object::Reference(np));
+        }
+    }
+    true
+}
+
+/// Field nguồn có (con cháu) là widget đã sang tệp đích không.
+fn field_has_mapped(src: &lopdf::Document, fid: lopdf::ObjectId, widgets: &std::collections::HashSet<lopdf::ObjectId>, depth: u32) -> bool {
+    if widgets.contains(&fid) {
+        return true;
+    }
+    if depth > 16 {
+        return false;
+    }
+    let Ok(d) = src.get_dictionary(fid) else { return false };
+    let Some(lopdf::Object::Array(kids)) = crate::pdfobj::dict_get(src, d, b"Kids") else { return false };
+    kids.iter()
+        .filter_map(|k| k.as_reference().ok())
+        .any(|k| field_has_mapped(src, k, widgets, depth + 1))
+}
+
+fn import_field(
+    src: &lopdf::Document,
+    out: &mut lopdf::Document,
+    fid: lopdf::ObjectId,
+    map: &mut HashMap<lopdf::ObjectId, lopdf::ObjectId>,
+    widgets: &std::collections::HashSet<lopdf::ObjectId>,
+) -> lopdf::ObjectId {
+    use lopdf::Object;
+    if let Some(&n) = map.get(&fid) {
+        return n;
+    }
+    let new_id = out.new_object_id();
+    map.insert(fid, new_id);
+    let Ok(d) = src.get_dictionary(fid) else {
+        out.objects.insert(new_id, Object::Null);
+        return new_id;
+    };
+    let d = d.clone();
+    let mut nd = lopdf::Dictionary::new();
+    for (k, v) in d.iter() {
+        match k.as_slice() {
+            b"Kids" => {
+                let kids = match crate::pdfobj::deref(src, v) {
+                    Object::Array(a) => a.clone(),
+                    _ => Vec::new(),
+                };
+                let mut keep = Vec::new();
+                for kid in kids.iter().filter_map(|k| k.as_reference().ok()) {
+                    if widgets.contains(&kid) {
+                        if let Some(&o) = map.get(&kid) {
+                            keep.push(Object::Reference(o));
+                        }
+                    } else if field_has_mapped(src, kid, widgets, 0) {
+                        keep.push(Object::Reference(import_field(src, out, kid, map, widgets)));
+                    }
+                }
+                nd.set("Kids", Object::Array(keep));
+            }
+            b"Parent" => {
+                if let Ok(pid) = v.as_reference() {
+                    nd.set("Parent", Object::Reference(import_field(src, out, pid, map, widgets)));
+                }
+            }
+            _ => {
+                let v = import_obj(src, out, v, map);
+                nd.set(k.clone(), v);
+            }
+        }
+    }
+    out.objects.insert(new_id, Object::Dictionary(nd));
+    new_id
+}
+
+/// Ghép bookmark, form và named destination của các tệp nguồn vào `output`
+/// (đã dựng bằng PDFium), đánh lại trang đích theo `plan`.
+fn carry_over_structure(main_input: &Path, plan: &[PagePlanEntry], output: &Path) -> Result<(), EngineError> {
+    use lopdf::{Dictionary, Object, StringFormat};
+    use std::collections::{BTreeMap, HashSet};
+
+    // Nguồn (theo thứ tự xuất hiện) → (trang nguồn → trang đích ĐẦU TIÊN) và
+    // mọi cặp (trang nguồn, trang đích) để ghép annotation.
+    let mut sources: Vec<(PathBuf, HashMap<u32, u32>, Vec<(u32, usize)>)> = Vec::new();
+    for (di, e) in plan.iter().enumerate() {
+        if let PageSource::Existing { source, src_index } = &e.page {
+            let path = source.clone().unwrap_or_else(|| main_input.to_path_buf());
+            let pos = match sources.iter().position(|(p, _, _)| *p == path) {
+                Some(i) => i,
+                None => {
+                    sources.push((path, HashMap::new(), Vec::new()));
+                    sources.len() - 1
+                }
+            };
+            sources[pos].1.entry(*src_index as u32).or_insert(di as u32);
+            sources[pos].2.push((*src_index as u32, di));
+        }
+    }
+    // Tệp còn mã hoá (lopdf không có mật khẩu) → bỏ qua tệp đó.
+    let mut pairs_of: Vec<Vec<(u32, usize)>> = Vec::new();
+    let srcs: Vec<(lopdf::Document, HashMap<u32, u32>)> = sources
+        .into_iter()
+        .filter_map(|(p, m, pairs)| {
+            let d = crate::pdfobj::load(&p).ok().filter(|d| !d.is_encrypted())?;
+            pairs_of.push(pairs);
+            Some((d, m))
+        })
+        .collect();
+    if srcs.is_empty() {
+        return Ok(());
+    }
+
+    let mut out = crate::pdfobj::load(output)?;
+    let out_pages: Vec<lopdf::ObjectId> = crate::pdfobj::page_ids(&out);
+    let mut changed = false;
+
+    // 1. Bookmark.
+    let mut tree = Vec::new();
+    for (src, pages) in &srcs {
+        tree.extend(remap_outline(crate::bookmarks::read_outline_doc(src), pages));
+    }
+    if !tree.is_empty() {
+        crate::bookmarks::write_outline_doc(&mut out, &tree)?;
+        changed = true;
+    }
+
+    // 2. Named destination (liên kết nội bộ kiểu hyperref /Dest (name)): dựng lại
+    //    name tree phẳng trỏ trang đích mới. Tên trùng giữa các tệp: tệp đầu thắng.
+    let mut dests: BTreeMap<Vec<u8>, Object> = BTreeMap::new();
+    for (src, pages) in &srcs {
+        let page_map = crate::bookmarks::page_index_map(src);
+        let Some(root) = crate::pdfobj::root_id(src).and_then(|r| src.get_dictionary(r).ok()) else { continue };
+        let mut entries: Vec<(Vec<u8>, Object)> = Vec::new();
+        if let Some(names) = crate::pdfobj::dict_of(src, root, b"Names") {
+            if let Some(node) = crate::pdfobj::dict_of(src, names, b"Dests") {
+                entries.extend(crate::pdfobj::name_tree_entries(src, node));
+            }
+        }
+        if let Some(old) = crate::pdfobj::dict_of(src, root, b"Dests") {
+            entries.extend(old.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        for (name, val) in entries {
+            if dests.contains_key(&name) {
+                continue;
+            }
+            let Some(r) = crate::bookmarks::resolve_dest(src, &page_map, &val) else { continue };
+            let Some(d) = r.page.and_then(|p| pages.get(&p)) else { continue };
+            let Some(&pid) = out_pages.get(*d as usize) else { continue };
+            dests.insert(name, crate::bookmarks::make_dest(pid, r.fit, r.left, r.top, r.zoom));
+        }
+    }
+    if !dests.is_empty() {
+        let mut arr = Vec::with_capacity(dests.len() * 2);
+        for (k, v) in dests {
+            arr.push(Object::String(k, StringFormat::Literal));
+            arr.push(v);
+        }
+        let mut node = Dictionary::new();
+        node.set("Names", Object::Array(arr));
+        let node_id = out.add_object(Object::Dictionary(node));
+        if let Some(root) = crate::pdfobj::root_id(&out) {
+            if let Ok(cat) = out.get_object_mut(root).and_then(Object::as_dict_mut) {
+                let mut names = match cat.get(b"Names") {
+                    Ok(Object::Dictionary(d)) => d.clone(),
+                    _ => Dictionary::new(),
+                };
+                names.set("Dests", Object::Reference(node_id));
+                cat.set("Names", Object::Dictionary(names));
+                changed = true;
+            }
+        }
+    }
+
+    // 3. Form. PDFium copy widget theo trang nhưng KHÔNG copy field cha: /Parent
+    //    của widget giữ nguyên SỐ object cũ → trỏ nhầm object khác trong tệp mới
+    //    (nhóm radio/field phân cấp mất hẳn). Ghép lại cây field từ tệp nguồn,
+    //    rồi dựng /AcroForm /Fields từ gốc của mọi widget (catalog cũng bị mất).
+    for ((src, _), pairs) in srcs.iter().zip(&pairs_of) {
+        if reattach_field_parents(src, &mut out, pairs, &out_pages) {
+            changed = true;
+        }
+    }
+    let mut roots: Vec<lopdf::ObjectId> = Vec::new();
+    let mut seen = HashSet::new();
+    for &pid in &out_pages {
+        for (id, d) in crate::pdfobj::page_annots(&out, pid) {
+            let Some(mut id) = id else { continue };
+            let is_widget = d
+                .get(b"Subtype")
+                .ok()
+                .and_then(|o| o.as_name().ok())
+                .map(|n| n == b"Widget")
+                .unwrap_or(false);
+            if !is_widget {
+                continue;
+            }
+            for _ in 0..32 {
+                let parent = out
+                    .get_dictionary(id)
+                    .ok()
+                    .and_then(|d| d.get(b"Parent").ok())
+                    .and_then(|o| o.as_reference().ok());
+                match parent {
+                    Some(p) => id = p,
+                    None => break,
+                }
+            }
+            if seen.insert(id) {
+                roots.push(id);
+            }
+        }
+    }
+    let has_acro = crate::pdfobj::root_id(&out)
+        .and_then(|r| out.get_dictionary(r).ok())
+        .map(|c| c.has(b"AcroForm"))
+        .unwrap_or(false);
+    if !roots.is_empty() && !has_acro {
+        let mut acro = Dictionary::new();
+        acro.set("Fields", Object::Array(roots.iter().map(|r| Object::Reference(*r)).collect()));
+        // DA/DR/NeedAppearances/SigFlags của tệp nguồn đầu tiên có form.
+        let src_acro = srcs.iter().find_map(|(src, _)| {
+            let root = crate::pdfobj::root_id(src)?;
+            let cat = src.get_dictionary(root).ok()?;
+            crate::pdfobj::dict_of(src, cat, b"AcroForm").map(|a| (src, a.clone()))
+        });
+        if let Some((src, a)) = src_acro {
+            let mut map = HashMap::new();
+            for key in [&b"DA"[..], &b"DR"[..], &b"NeedAppearances"[..], &b"SigFlags"[..], &b"Q"[..]] {
+                if let Ok(v) = a.get(key) {
+                    let v = import_obj(src, &mut out, v, &mut map);
+                    acro.set(key.to_vec(), v);
+                }
+            }
+        }
+        let acro_id = out.add_object(Object::Dictionary(acro));
+        if let Some(root) = crate::pdfobj::root_id(&out) {
+            if let Ok(cat) = out.get_object_mut(root).and_then(Object::as_dict_mut) {
+                cat.set("AcroForm", Object::Reference(acro_id));
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
+        return Ok(());
+    }
+    let tmp = output.with_extension("ffcarry.tmp");
+    crate::pdfobj::save(&mut out, &tmp)?;
+    std::fs::rename(&tmp, output).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        EngineError::Io(e)
+    })
 }
 
 /// Plan "identity": giữ nguyên toàn bộ trang của `input` theo thứ tự hiện tại

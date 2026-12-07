@@ -138,3 +138,158 @@ fn sanitize_keeps_trailer_size_consistent() {
     ff_engine::sanitize_document(&fx, &out, &SanitizeOptions::all()).expect("sanitize");
     assert_trailer_size_consistent(&out);
 }
+
+// ---------------------------------------------------------------------------
+// Đợt 2 (kiểm thử E2E trên app thật).
+// ---------------------------------------------------------------------------
+
+fn form_fixture(out: &Path) {
+    use ff_engine::{FieldKind, FieldSpec};
+    let spec = |name: &str, kind: FieldKind, rect: [f32; 4]| FieldSpec {
+        name: name.into(),
+        kind,
+        page_index: 0,
+        rect,
+        ..Default::default()
+    };
+    let mut specs = vec![spec("hoTen", FieldKind::Text, [50.0, 600.0, 300.0, 622.0])];
+    for (i, ev) in ["Nam", "Nữ"].iter().enumerate() {
+        let x = 50.0 + i as f32 * 60.0;
+        let mut r = spec("gioiTinh", FieldKind::Radio, [x, 560.0, x + 14.0, 574.0]);
+        r.export_value = ev.to_string();
+        specs.push(r);
+    }
+    ff_engine::create_fields(&corpus("sample-multipage.pdf"), &specs, out).expect("create_fields");
+}
+
+#[test]
+fn organize_keeps_bookmarks_forms_and_remaps_pages() {
+    let pdf = pdfium();
+    // Xoay 1 trang: bookmark còn đủ, đúng trang.
+    let rot = tmp("ff_regress_org_rot.pdf");
+    ff_engine::rotate_pages(&pdf, &corpus("sample-multipage.pdf"), &[0], 90, &rot, None).expect("rotate");
+    let t = ff_engine::get_outline(&rot).unwrap();
+    assert_eq!(t.iter().map(|b| (b.title.as_str(), b.page_index)).collect::<Vec<_>>(),
+        [("Chapter 1", Some(0)), ("Chapter 2", Some(1)), ("Chapter 3", Some(2))]);
+    assert_trailer_size_consistent(&rot);
+
+    // Xoá trang 2: bookmark trỏ trang đó (không con) bị bỏ, trang sau dồn lên.
+    let del = tmp("ff_regress_org_del.pdf");
+    ff_engine::delete_pages(&pdf, &corpus("sample-multipage.pdf"), &[1], &del, None).expect("delete");
+    let t = ff_engine::get_outline(&del).unwrap();
+    assert_eq!(t.iter().map(|b| (b.title.as_str(), b.page_index)).collect::<Vec<_>>(),
+        [("Chapter 1", Some(0)), ("Chapter 3", Some(1))]);
+
+    // Form: ô form còn nguyên sau khi xoay (trước đây form_list 23 → 0).
+    let form = tmp("ff_regress_org_form.pdf");
+    form_fixture(&form);
+    let before = ff_engine::list_form_fields(&form).unwrap().len();
+    let form_rot = tmp("ff_regress_org_form_rot.pdf");
+    ff_engine::rotate_pages(&pdf, &form, &[0], 90, &form_rot, None).expect("rotate form");
+    assert_eq!(ff_engine::list_form_fields(&form_rot).unwrap().len(), before);
+    assert_eq!(ff_engine::list_widgets(&form_rot).unwrap().len(), 3);
+}
+
+#[test]
+fn widgets_found_when_annots_is_indirect() {
+    let form = tmp("ff_regress_annots_ind_src.pdf");
+    form_fixture(&form);
+    // /Annots thành tham chiếu gián tiếp (như mẫu IRS W-9: /Annots 1060 0 R).
+    let mut doc = lopdf::Document::load(&form).unwrap();
+    let page = *doc.get_pages().get(&1).unwrap();
+    let arr = doc.get_dictionary(page).unwrap().get(b"Annots").unwrap().clone();
+    let arr_id = doc.add_object(arr);
+    doc.get_object_mut(page).unwrap().as_dict_mut().unwrap().set("Annots", lopdf::Object::Reference(arr_id));
+    let ind = tmp("ff_regress_annots_ind.pdf");
+    doc.save(&ind).unwrap();
+    let ws = ff_engine::list_widgets(&ind).unwrap();
+    assert_eq!(ws.len(), 3, "{ws:?}");
+    assert!(ws.iter().all(|w| w.page_index == 0));
+}
+
+#[test]
+fn radio_export_values_keep_vietnamese() {
+    let form = tmp("ff_regress_radio_vi.pdf");
+    form_fixture(&form);
+    let ws = ff_engine::list_widgets(&form).unwrap();
+    let ev: Vec<&str> = ws.iter().filter(|w| w.name == "gioiTinh").map(|w| w.export_value.as_str()).collect();
+    assert_eq!(ev, ["Nam", "Nữ"]);
+}
+
+#[test]
+fn redaction_does_not_erase_neighbouring_lines() {
+    let pdf = pdfium();
+    let txt = tmp("ff_regress_redact.txt");
+    std::fs::write(&txt, "Contact: john.doe@example.com\nID: ABC-1234-XYZ\nXin chao the gioi\n").unwrap();
+    let src = tmp("ff_regress_redact_src.pdf");
+    ff_engine::text_to_pdf(&txt, &ff_engine::TextPdfOptions::default(), &src).expect("text_to_pdf");
+    let spec = ff_engine::RedactSearchSpec { terms: vec!["ABC-1234-XYZ".into()], ..Default::default() };
+    let hits = ff_engine::search_redact(&pdf, &src, &spec, None).unwrap();
+    assert_eq!(hits.len(), 1);
+    let out = tmp("ff_regress_redact_out.pdf");
+    ff_engine::redact_areas(&pdf, &src, hits[0].page_index, &hits[0].rects, &out, None).expect("redact");
+    let text = ff_engine::extract_text(&pdf, &out, 0, None).unwrap();
+    assert!(!text.contains("ABC-1234-XYZ"), "{text}");
+    assert!(text.contains("john.doe@example.com"), "dòng trên bị xoá oan: {text}");
+    assert!(text.contains("Xin chao the gioi"), "dòng dưới bị xoá oan: {text}");
+}
+
+#[test]
+fn freetext_and_export_text_are_extractable() {
+    let pdf = pdfium();
+    // DOCX không được chứa ký tự cấm trong XML (PDFium trả \x02 cho gạch nối mềm).
+    let docx = tmp("ff_regress_export.docx");
+    ff_engine::export_docx(&pdf, &corpus("sample-multipage.pdf"), &docx, None).expect("docx");
+    // Zip kiểu STORE → document.xml nằm nguyên văn giữa các header zip (header
+    // zip có byte 0x02 hợp lệ, nên chỉ xét phần XML).
+    let raw = std::fs::read(&docx).unwrap();
+    let start = raw.windows(11).position(|w| w == b"<w:document").expect("document.xml");
+    let end = raw.windows(13).position(|w| w == b"</w:document>").expect("hết document.xml");
+    let xml = &raw[start..end];
+    assert!(
+        !xml.iter().any(|&b| b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r'),
+        "ký tự cấm XML trong document.xml"
+    );
+
+    // Font Type0 nhúng (FreeText) có /ToUnicode → chữ copy/tìm được.
+    let out = tmp("ff_regress_freetext.pdf");
+    let mut ft = AnnotSpec::markup(AnnotKind::FreeText, 0, Rect { left: 72.0, bottom: 400.0, right: 400.0, top: 440.0 }, [0, 0, 0, 255]);
+    ft.contents = Some("Xin chào thế giới".into());
+    ff_engine::apply_annotations(&pdf, &corpus("sample-multipage.pdf"), &out, &[ft]).unwrap();
+    let doc = lopdf::Document::load(&out).unwrap();
+    let type0_with_tu = doc.objects.values().filter(|o| {
+        o.as_dict().map(|d| d.get(b"Subtype").and_then(|s| s.as_name()).map(|n| n == b"Type0").unwrap_or(false) && d.has(b"ToUnicode")).unwrap_or(false)
+    }).count();
+    assert!(type0_with_tu >= 1, "font Type0 thiếu /ToUnicode");
+}
+
+#[test]
+fn signature_checks_detect_rewrite_and_skip_usage_rights() {
+    let id = tmp("ff_regress_sig_id.pem");
+    ff_engine::generate_self_signed_id("Kiem Thu", &id).unwrap();
+    let signed = tmp("ff_regress_signed.pdf");
+    ff_engine::sign_pdf(&corpus("sample-multipage.pdf"), &id, "ok", "Kiem Thu", &signed).unwrap();
+    assert_eq!(ff_engine::verify_signatures(&signed).unwrap().len(), 1);
+
+    // Ghi lại toàn bộ tệp (như công cụ không lưu tăng dần) → chữ ký HỎNG, phải
+    // vẫn được liệt kê (không hợp lệ) chứ không phải "không có chữ ký".
+    let mut doc = lopdf::Document::load(&signed).unwrap();
+    let rewritten = tmp("ff_regress_signed_rewritten.pdf");
+    doc.save(&rewritten).unwrap();
+    let checks = ff_engine::verify_signatures(&rewritten).unwrap();
+    assert_eq!(checks.len(), 1, "chữ ký hỏng bị bỏ qua");
+    assert!(!checks[0].is_valid());
+
+    // Chữ ký quyền sử dụng /UR3 (Adobe Reader extensions) không phải chữ ký tài liệu.
+    let mut raw = std::fs::read(&signed).unwrap();
+    let pos = raw.windows(10).position(|w| w == b"/ByteRange").unwrap();
+    // Như mẫu IRS W-9: /Reference ở đầu dict, cách /ByteRange cả khối hex
+    // /Contents dài → đệm thêm >4 KB để chắc chắn vùng dò lùi đủ xa.
+    let obj = raw[..pos].windows(3).rposition(|w| w == b"obj").unwrap() + 3;
+    let mut ins = b"\n<</Type/SigRef/TransformMethod/UR3>>\n".to_vec();
+    ins.extend(std::iter::repeat(b' ').take(8192));
+    raw.splice(obj..obj, ins);
+    let ur = tmp("ff_regress_ur3.pdf");
+    std::fs::write(&ur, &raw).unwrap();
+    assert!(ff_engine::verify_signatures(&ur).unwrap().is_empty());
+}

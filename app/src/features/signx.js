@@ -362,6 +362,9 @@
 
   async function fsApply() {
     if (!fs.items.length || !needDoc()) return;
+    // Điền & Ký ghi lại toàn bộ tệp → chữ ký số đã có sẽ HỎNG (như Foxit: cảnh báo trước).
+    if (state.sigCount > 0 &&
+        !(await confirmModal(t("sx.fsSignedTitle"), t("sx.fsSignedMsg", { n: state.sigCount }), t("sx.fsSignedOk")))) return;
     const out = await invoke("pick_save_pdf");
     if (!out) return;
     const items = fs.items.map((it) => {
@@ -1031,11 +1034,11 @@
       notes.push(c.certSelfSigned ? t("sx.vNoteSelfSigned") : t("sx.vNoteChain"));
       if (!c.certValidAtSigning) notes.push(t("sx.vNoteCertTime"));
       return `<details class="sx-sig ${st.cls}"${checks.length === 1 ? " open" : ""}>
-        <summary><i data-icon="${st.icon}"></i><b>${esc(t("sx.vRev", { n: c.revision }))}</b> ${esc(t("sx.vBy", { name: c.signer }))}<span class="sx-sigtime">${esc(c.signTime)}</span></summary>
+        <summary><i data-icon="${st.icon}"></i><b>${esc(t("sx.vRev", { n: c.revision }))}</b> ${esc(t("sx.vBy", { name: c.signer || t("sx.vUnknown") }))}<span class="sx-sigtime">${esc(c.signTime)}</span></summary>
         <p class="sx-sigstat">${esc(st.text)}</p>
         <ul class="sx-notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
         <table class="kv">
-          ${kv("sx.vSigner", c.name || c.signer)}${kv("sx.vTime", c.signTime)}${kv("sx.vReason", c.reason)}${kv("sx.vLocation", c.location)}${kv("sx.vContact", c.contactInfo)}
+          ${kv("sx.vSigner", c.name || c.signer || t("sx.vUnknown"))}${kv("sx.vTime", c.signTime)}${kv("sx.vReason", c.reason)}${kv("sx.vLocation", c.location)}${kv("sx.vContact", c.contactInfo)}
           ${kv("sx.vFilter", c.subFilter)}
           ${kv("sx.vSubject", c.certSubject)}${kv("sx.vIssuer", c.certIssuer)}${kv("sx.vSerial", c.certSerial)}
           ${kv("sx.vValidity", c.certNotBefore && `${c.certNotBefore} → ${c.certNotAfter}`)}
@@ -1055,10 +1058,13 @@
   // Mở tài liệu có chữ ký → báo trạng thái ở thanh dưới (như thanh chữ ký Foxit).
   async function backgroundVerify() {
     const p = state.path;
+    state.sigCount = 0;
     if (!p) return;
     try {
       const checks = await invoke("signx_verify", { input: p });
-      if (!checks.length || state.path !== p) return;
+      if (state.path !== p) return;
+      state.sigCount = checks.length;
+      if (!checks.length) return;
       const ok = checks.every((c) => c.intact && (c.coversDocument || c.laterChangesAreSignatures));
       status(ok ? t("sx.barValid", { n: checks.length }) : t("sx.barInvalid", { n: checks.length }));
     } catch (_) {}

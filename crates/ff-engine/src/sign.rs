@@ -1229,14 +1229,42 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
             continue;
         }
         let (a0, a1, b0, b1) = (nums[0] as usize, nums[1] as usize, nums[2] as usize, nums[3] as usize);
+        // Chữ ký "quyền sử dụng" của Adobe Reader (/Perms /UR3, vd mẫu IRS W-9)
+        // không phải chữ ký tài liệu — Acrobat/Foxit không liệt kê nó.
+        if is_usage_rights_sig(&bytes, br_pos) {
+            continue;
+        }
+        // Tệp bị GHI LẠI toàn bộ sau khi ký (không phải lưu tăng dần) → offset
+        // /ByteRange không còn khớp nội dung: chữ ký vẫn còn nhưng đã HỎNG — phải
+        // báo "không hợp lệ", không được lặng lẽ coi như tài liệu chưa ký.
+        let broken = |bytes: &[u8]| {
+            let meta = sig_dict_meta(bytes, br_pos, br_pos);
+            SignatureCheck {
+                signer: meta.get("Name").cloned().unwrap_or_default(),
+                name: meta.get("Name").cloned().unwrap_or_default(),
+                reason: meta.get("Reason").cloned().unwrap_or_default(),
+                location: meta.get("Location").cloned().unwrap_or_default(),
+                contact_info: meta.get("ContactInfo").cloned().unwrap_or_default(),
+                sign_time: meta.get("M").map(|m| pdf_date_display(m)).unwrap_or_default(),
+                ..Default::default()
+            }
+        };
         if a0 + a1 > bytes.len() || b0 + b1 > bytes.len() || a1 > b0 {
+            let mut c = broken(&bytes);
+            c.revision = out.len() + 1;
+            out.push(c);
             continue;
         }
         // Khoảng loại ra [a1, b0) chính là hex Contents giữa '<' và '>'.
         let hex = &bytes[a1..b0];
         let hex = hex.strip_prefix(b"<").unwrap_or(hex);
         let hex = hex.strip_suffix(b">").unwrap_or(hex);
-        let Some(mut cms_der) = from_hex(hex) else { continue };
+        let Some(mut cms_der) = from_hex(hex) else {
+            let mut c = broken(&bytes);
+            c.revision = out.len() + 1;
+            out.push(c);
+            continue;
+        };
         if let Some(n) = der_total_len(&cms_der) {
             cms_der.truncate(n);
         }
@@ -1248,7 +1276,8 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
 
         let mut check = match verify_cms(&cms_der, &bytes[a0..a0 + a1], &bytes[b0..b0 + b1]) {
             Ok(c) => c,
-            Err(_) => SignatureCheck { signer: "(không đọc được)".into(), ..Default::default() },
+            // signer rỗng → UI hiện nhãn "không đọc được" theo ngôn ngữ giao diện.
+            Err(_) => SignatureCheck::default(),
         };
         check.covers_document = covers_document;
         check.later_changes_are_signatures = later_changes_are_signatures;
@@ -1269,6 +1298,23 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
         out.push(check);
     }
     Ok(out)
+}
+
+/// Signature dict chứa `/ByteRange` ở `br_pos` là chữ ký quyền sử dụng
+/// (/Reference [<< /TransformMethod /UR3 >>]) chứ không phải chữ ký tài liệu.
+fn is_usage_rights_sig(bytes: &[u8], br_pos: usize) -> bool {
+    // /Contents (hex, có thể hàng chục KB) thường nằm GIỮA /Reference và
+    // /ByteRange → lùi xa tới đầu object (hex chỉ gồm 0-9a-fA-F nên không thể
+    // chứa "obj" hay "/UR3").
+    const BACK: usize = 256 * 1024;
+    let from = rfind(&bytes[br_pos.saturating_sub(BACK)..br_pos], b"obj")
+        .map(|p| p + br_pos.saturating_sub(BACK))
+        .unwrap_or(br_pos.saturating_sub(BACK));
+    let to = find_from(bytes, b"endobj", br_pos).unwrap_or(bytes.len()).min(br_pos + 65536).min(bytes.len());
+    let win = &bytes[from..to];
+    // Hex của /Contents chỉ gồm 0-9A-F → "UR3"/"/UR " không thể khớp nhầm vào đó.
+    find_from(win, b"/UR3", 0).is_some() || find_from(win, b"/TransformMethod/UR", 0).is_some()
+        || find_from(win, b"/TransformMethod /UR", 0).is_some()
 }
 
 /// Đọc các khoá text của signature dict chứa `/ByteRange` ở `br_pos`
@@ -1590,8 +1636,19 @@ fn common_name(cert: &x509_cert::Certificate) -> Option<String> {
 }
 
 fn cert_email(cert: &x509_cert::Certificate) -> Option<String> {
-    // emailAddress trong DN (1.2.840.113549.1.9.1); SAN rfc822 bỏ qua cho gọn.
-    dn_attr(&cert.tbs_certificate.subject, "1.2.840.113549.1.9.1")
+    // emailAddress trong DN (1.2.840.113549.1.9.1), không có thì rfc822Name
+    // trong SubjectAltName (Digital ID do app tạo ghi e-mail vào SAN).
+    dn_attr(&cert.tbs_certificate.subject, "1.2.840.113549.1.9.1").or_else(|| {
+        use x509_cert::ext::pkix::name::GeneralName;
+        use x509_cert::ext::pkix::SubjectAltName;
+        let exts = cert.tbs_certificate.extensions.as_ref()?;
+        let ext = exts.iter().find(|e| e.extn_id.to_string() == "2.5.29.17")?;
+        let san = SubjectAltName::from_der(ext.extn_value.as_bytes()).ok()?;
+        san.0.iter().find_map(|g| match g {
+            GeneralName::Rfc822Name(m) => Some(m.to_string()),
+            _ => None,
+        })
+    })
 }
 
 fn dn_attr(name: &x509_cert::name::Name, oid: &str) -> Option<String> {

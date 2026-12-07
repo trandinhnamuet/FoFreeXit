@@ -64,8 +64,12 @@
   }
   // Lớp .cr-modal (độ rộng hộp thoại) chỉ sống cùng hộp thoại của tệp này:
   // đóng modal / modal khác mở đè → gỡ để không ảnh hưởng tính năng khác.
+  // CHỈ gỡ khi đang có lớp: classList.remove() token vắng mặt vẫn ghi lại thuộc
+  // tính class (DOM spec) → sinh bản ghi mutation mới → observer (subtree) chạy
+  // lại vô hạn, treo cứng UI mỗi khi mở BẤT KỲ hộp thoại nào.
   new MutationObserver(() => {
     const box = $("modalBox");
+    if (!box.classList.contains("cr-modal")) return;
     if ($("modalOverlay").classList.contains("hidden") || !box.querySelector("#crCancel")) box.classList.remove("cr-modal");
   }).observe($("modalOverlay"), { attributes: true, attributeFilter: ["class"], subtree: true, childList: true });
   function opt(value, key, sel) {

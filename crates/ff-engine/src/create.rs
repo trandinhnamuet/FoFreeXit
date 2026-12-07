@@ -760,7 +760,7 @@ fn wrap_text_line(line: &str, width_of: &dyn Fn(&str) -> f32, max_w: f32) -> Vec
 }
 
 /// Dựng /ToUnicode (GID → Unicode) để trích/tìm/copy chữ đúng.
-fn to_unicode_cmap(map: &BTreeMap<u16, char>) -> Vec<u8> {
+pub(crate) fn to_unicode_cmap(map: &BTreeMap<u16, char>) -> Vec<u8> {
     let mut s = String::from(
         "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
 /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\

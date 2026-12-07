@@ -85,23 +85,13 @@ fn write_parts(
     outlines: Option<&[Vec<Bookmark>]>,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, EngineError> {
-    let src = pdfium
-        .load_pdf_from_file(input, password)
+    let count = crate::render::page_count(pdfium, input, password)
         .map_err(|e| EngineError::Pdfium(format!("mở {}: {e}", input.display())))?;
-    let count = src.pages().len();
     let mut used: HashSet<String> = HashSet::new();
     let mut outputs = Vec::new();
     for (pi, (a, b, name)) in parts.iter().enumerate() {
         if *a > *b || *b >= count {
             return Err(EngineError::Pdfium(format!("dải trang {}-{} không hợp lệ", a + 1, b + 1)));
-        }
-        let mut dest = pdfium
-            .create_new_pdf()
-            .map_err(|e| EngineError::Pdfium(format!("tạo tài liệu mới: {e}")))?;
-        for (k, i) in (*a..=*b).enumerate() {
-            dest.pages_mut()
-                .copy_page_from_document(&src, i, k as u16)
-                .map_err(|e| EngineError::Pdfium(format!("copy trang {}: {e}", i + 1)))?;
         }
         // Trùng tên (2 bookmark cùng tiêu đề) → "Tên (2)".
         let mut fname = name.clone();
@@ -111,8 +101,11 @@ fn write_parts(
             n += 1;
         }
         let out = out_dir.join(format!("{fname}.pdf"));
-        dest.save_to_file(&out)
-            .map_err(|e| EngineError::Pdfium(format!("lưu {}: {e}", out.display())))?;
+        // Cùng lõi với Tổ chức trang: giữ bookmark/form/named destination của
+        // phần trang được tách (và dung lượng khớp phép đo của split_by_size).
+        let plan: Vec<crate::organize::PagePlanEntry> =
+            (*a..=*b).map(crate::organize::PagePlanEntry::existing).collect();
+        crate::organize::build_document(pdfium, input, &plan, &out, password)?;
         if let Some(tree) = outlines.and_then(|o| o.get(pi)).filter(|t| !t.is_empty()) {
             set_outline(&out, &out, tree)?;
         }
@@ -289,6 +282,85 @@ pub fn split_by_size(
     base_name: &str,
     password: Option<&str>,
 ) -> Result<Vec<PathBuf>, EngineError> {
-    let ranges = plan_split_by_size(input, max_bytes)?;
+    let planned = plan_split_by_size(input, max_bytes)?;
+    let ranges = refine_by_measured_size(pdfium, input, &planned, max_bytes, password)?;
     split_by_ranges(pdfium, input, &ranges, out_dir, base_name, password)
+}
+
+/// Ước lượng theo object nguồn có thể lệch xa dung lượng THẬT khi ghi (vd bài
+/// báo arXiv: giới hạn 0,5 MB ra phần 1,35 MB) → đo thật: lấy điểm cắt ước lượng
+/// làm phỏng đoán, nới rộng khi còn vừa, tìm nhị phân điểm cắt lớn nhất mà tệp
+/// ghi ra ≤ `max_bytes`. Một trang đơn lớn hơn giới hạn vẫn thành 1 tệp.
+fn refine_by_measured_size(
+    pdfium: &Pdfium,
+    input: &Path,
+    planned: &[(u16, u16)],
+    max_bytes: u64,
+    password: Option<&str>,
+) -> Result<Vec<(u16, u16)>, EngineError> {
+    let Some(&(_, last)) = planned.last() else { return Ok(Vec::new()) };
+    let tmp = std::env::temp_dir().join(format!(
+        "ff_splitsize_{}_{}.pdf",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    let mut cache: HashMap<(u16, u16), u64> = HashMap::new();
+    let mut measure = |a: u16, b: u16| -> Result<u64, EngineError> {
+        if let Some(&n) = cache.get(&(a, b)) {
+            return Ok(n);
+        }
+        let pages: Vec<u16> = (a..=b).collect();
+        crate::organize::extract_pages(pdfium, input, &pages, &tmp, password)?;
+        let n = std::fs::metadata(&tmp)?.len();
+        cache.insert((a, b), n);
+        Ok(n)
+    };
+    let mut out = Vec::new();
+    let mut start: u16 = 0;
+    let result = (|| -> Result<(), EngineError> {
+        while start <= last {
+            // Phỏng đoán: điểm cắt ước lượng của đoạn chứa `start`.
+            let guess = planned.iter().find(|(a, b)| *a <= start && start <= *b).map(|r| r.1).unwrap_or(start);
+            let (mut lo, mut hi);
+            if measure(start, guess)? <= max_bytes {
+                // Vừa → nới gấp đôi tới khi vượt hoặc hết trang.
+                lo = guess;
+                let mut step: u16 = 1;
+                loop {
+                    if lo == last {
+                        hi = last + 1;
+                        break;
+                    }
+                    let probe = lo.saturating_add(step).min(last);
+                    if measure(start, probe)? <= max_bytes {
+                        lo = probe;
+                        step = step.saturating_mul(2);
+                    } else {
+                        hi = probe;
+                        break;
+                    }
+                }
+            } else {
+                lo = start; // 1 trang luôn được nhận
+                hi = guess;
+            }
+            // Bất biến: [start..=lo] vừa (hoặc lo == start), [start..=hi] vượt.
+            while hi > lo + 1 {
+                let mid = lo + (hi - lo) / 2;
+                if measure(start, mid)? <= max_bytes {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            out.push((start, lo));
+            if lo == u16::MAX {
+                break;
+            }
+            start = lo + 1;
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result.map(|_| out)
 }

@@ -265,6 +265,13 @@ async function loadDocument(path) {
         meta = await invoke("open_document", { path: usable });
       }
     }
+    // Tệp có mật khẩu/hỏng được mở qua bản tạm (giải mã/sửa): giữ đường dẫn
+    // GỐC cho tên mặc định khi Tách/Bates/Lưu… và dọn bản tạm của tài liệu
+    // trước (bản giải mã là bản RÕ — không được để lại trong %TEMP%).
+    const prevTemp = state.tempPath;
+    state.origPath = path;
+    state.tempPath = openedPath !== path ? openedPath : null;
+    if (prevTemp && prevTemp !== openedPath) invoke("edit_cleanup", { paths: [prevTemp] }).catch(() => {});
     state.path = openedPath;
     state.textLayers = {};
     state.hits = [];
@@ -688,6 +695,7 @@ function gotoNextPage() { goToPage(Math.min(state.pages.length - 1, currentPageI
 
 let thumbObserver;
 const THUMB_W = 130;
+const THUMB_BLANK = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 function buildThumbnails() {
   const box = $("thumbs");
@@ -706,7 +714,9 @@ function buildThumbnails() {
     // Giữ chỗ đúng tỉ lệ để placeholder có chiều cao (observer hoạt động đúng).
     const thumbH = Math.round(THUMB_W * (p.heightPt / p.widthPt));
     el.style.minHeight = thumbH + 18 + "px";
-    el.innerHTML = `<img alt="t${p.index}" style="height:${thumbH}px"/><div class="n">${p.index + 1}</div>`;
+    // Ảnh giữ chỗ trong suốt 1×1 (nền trắng từ CSS): <img> chưa có src hiện
+    // icon "ảnh hỏng" + chữ alt ("t0", "t1"…) trong lúc chờ render.
+    el.innerHTML = `<img src="${THUMB_BLANK}" alt="${escapeHtml(t("viewer.pageAlt", { n: p.index + 1 }))}" style="height:${thumbH}px"/><div class="n">${p.index + 1}</div>`;
     el.addEventListener("click", () => goToPage(p.index));
     box.appendChild(el);
     thumbObserver.observe(el);
@@ -1982,6 +1992,7 @@ function buildComments() {
 // ---------- Copy ----------
 
 async function copyCurrentPage() {
+  if (!state.path || !state.pages.length) { $("status").textContent = t("x.noDoc"); return; }
   try {
     const txt = await invoke("page_text", { path: state.path, page: state.current });
     await navigator.clipboard.writeText(txt);

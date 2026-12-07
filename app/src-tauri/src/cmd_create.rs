@@ -243,7 +243,7 @@ pub fn create_source_info(files: Vec<String>) -> Vec<SourceInfoDto> {
 }
 
 /// Công cụ ngoài sẵn có (UI bật/tắt mục + giải thích).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_tools_status() -> serde_json::Value {
     serde_json::json!({
         "browser": ff_engine::find_browser().is_ok(),

@@ -78,7 +78,13 @@ pub(crate) fn widget_page_map(doc: &Document) -> BTreeMap<ObjectId, u16> {
     let mut map = BTreeMap::new();
     for (page_no, page_id) in doc.get_pages() {
         if let Ok(page) = doc.get_object(page_id).and_then(Object::as_dict) {
-            if let Ok(annots) = page.get(b"Annots").and_then(Object::as_array) {
+            // /Annots có thể là tham chiếu gián tiếp (vd mẫu IRS W-9: /Annots 1060 0 R)
+            // — không deref thì mọi widget mất trang → tab Form không hiện ô nào.
+            let annots = match page.get(b"Annots") {
+                Ok(Object::Reference(r)) => doc.get_object(*r).and_then(Object::as_array),
+                other => other.and_then(Object::as_array),
+            };
+            if let Ok(annots) = annots {
                 for a in annots {
                     if let Ok(id) = a.as_reference() {
                         map.insert(id, (page_no - 1) as u16);

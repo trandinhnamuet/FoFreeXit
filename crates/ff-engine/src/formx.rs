@@ -1083,13 +1083,14 @@ fn rect_obj(r: [f32; 4]) -> Object {
     ])
 }
 
-/// Tên trạng thái PDF hợp lệ (name không chứa khoảng trắng/ký tự đặc biệt).
+/// Tên trạng thái (export value) của checkbox/radio. GIỮ NGUYÊN chữ (kể cả
+/// tiếng Việt, khoảng trắng): lopdf tự mã hoá byte ngoài 33..126 và ký tự phân
+/// cách thành #xx khi ghi name, đọc lại giải UTF-8 → "Nữ" ≠ "Nú" ≠ "N". Trước
+/// đây mọi ký tự non-ASCII thành '_' rồi bị cắt → "Nữ" thành "N", điền lại
+/// "Nữ" không khớp, 2 giá trị khác nhau đụng tên.
 fn state_name(s: &str, fallback: &str) -> String {
-    let t: String = s
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' { c } else { '_' })
-        .collect();
-    let t = t.trim_matches('_').to_string();
+    let t: String = s.chars().filter(|c| !c.is_control()).collect();
+    let t = t.trim().to_string();
     if t.is_empty() || t.eq_ignore_ascii_case("off") {
         fallback.into()
     } else {

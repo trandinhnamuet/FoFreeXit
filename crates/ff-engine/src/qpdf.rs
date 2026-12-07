@@ -91,7 +91,39 @@ fn run_qpdf(args: &[&str]) -> Result<(), EngineError> {
 pub fn repair(input: &Path, output: &Path) -> Result<(), EngineError> {
     let i = path_arg(input);
     let o = path_arg(output);
-    run_qpdf(&[&i, &o])
+    run_qpdf(&[&i, &o])?;
+    ensure_trailer_size(output)
+}
+
+/// Tệp mất cả trailer (bị cắt cụt): qpdf dựng lại xref nhưng giữ nguyên trailer
+/// "mồ côi" → thiếu /Size (qpdf chỉ cảnh báo). PDFium bỏ qua, còn lopdf (bookmark,
+/// liên kết, đính kèm, form…) từ chối "invalid file trailer". Bổ sung /Size = số
+/// mục của bảng xref cuối. Trailer nằm SAU bảng xref nên offset không đổi.
+fn ensure_trailer_size(path: &Path) -> Result<(), EngineError> {
+    let mut bytes = std::fs::read(path)?;
+    let Some(t) = rfind_bytes(&bytes, b"trailer") else { return Ok(()) };
+    let Some(open) = find_bytes(&bytes[t..], b"<<").map(|p| p + t) else { return Ok(()) };
+    let end = find_bytes(&bytes[open..], b"startxref").map(|p| p + open).unwrap_or(bytes.len());
+    if find_bytes(&bytes[open..end], b"/Size").is_some() {
+        return Ok(());
+    }
+    // Dòng "xref" rồi "0 N" của bảng cuối cùng (trước trailer).
+    let Some(x) = rfind_bytes(&bytes[..t], b"xref") else { return Ok(()) };
+    let head = String::from_utf8_lossy(&bytes[x + 4..(x + 64).min(t)]).into_owned();
+    let mut it = head.split_ascii_whitespace();
+    let (Some(_first), Some(n)) = (it.next(), it.next().and_then(|v| v.parse::<u64>().ok())) else { return Ok(()) };
+    let ins = format!(" /Size {n}");
+    bytes.splice(open + 2..open + 2, ins.into_bytes());
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn rfind_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).rposition(|w| w == needle)
 }
 
 /// Quyền hạn áp khi mã hoá (Phase 5) — map thẳng sang cờ AES-256 của qpdf.
@@ -191,8 +223,16 @@ pub fn ensure_openable(
     if pdfium.load_pdf_from_file(input, password).is_ok() {
         return Ok(input.to_path_buf());
     }
+    // Kèm băm đường dẫn đầy đủ: 2 tệp trùng tên ở 2 thư mục (hoặc 2 cửa sổ app)
+    // không ghi đè bản sửa của nhau.
+    let tag = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        input.hash(&mut h);
+        h.finish() as u32
+    };
     let repaired = std::env::temp_dir().join(format!(
-        "ff_repaired_{}.pdf",
+        "ff_repaired_{}_{tag:08x}.pdf",
         // file_stem (không phải file_name) để khỏi thành "x.pdf.pdf".
         input.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     ));

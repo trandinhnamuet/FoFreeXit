@@ -288,7 +288,7 @@ pub fn annot_list_detailed(path: String) -> Result<Vec<AnnotDetailDto>, String> 
 }
 
 /// Lưu mọi thay đổi chú thích của phiên sang `output` trong 1 lần.
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn annot_save(
     input: String,

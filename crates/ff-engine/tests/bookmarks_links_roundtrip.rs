@@ -392,12 +392,15 @@ fn split_by_size_respects_limit_approximately() {
     assert_eq!(ff_engine::plan_split_by_size(&input, 50_000_000).unwrap(), vec![(0, 9)]);
     let dir = tmp_dir("ff_split_size_out");
     let outs = ff_engine::split_by_size(&pdf, &input, 4096, &dir, "doc", None).unwrap();
-    assert_eq!(outs.len(), ranges.len());
+    // Dung lượng được ĐO THẬT (ước lượng chỉ là điểm xuất phát) → số phần có
+    // thể ít hơn ước lượng, nhưng mỗi phần nhiều trang phải ≤ giới hạn.
+    assert!(!outs.is_empty() && outs.len() <= ranges.len(), "{} phần", outs.len());
     let total: u16 = outs.iter().map(|o| ff_engine::page_count(&pdf, o, None).unwrap()).sum();
     assert_eq!(total, 10);
     for o in &outs {
         let sz = std::fs::metadata(o).unwrap().len();
-        assert!(sz < 4096 * 2, "{} = {sz} byte", o.display());
+        let n = ff_engine::page_count(&pdf, o, None).unwrap();
+        assert!(sz <= 4096 || n == 1, "{} = {sz} byte ({n} trang)", o.display());
     }
 }
 

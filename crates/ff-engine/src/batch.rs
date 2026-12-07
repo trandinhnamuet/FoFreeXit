@@ -310,6 +310,20 @@ pub fn validate_steps(steps: &[BatchStep]) -> Result<(), EngineError> {
             )));
         }
     }
+    // Kiểm tra tham số TRƯỚC khi chạy (không để từng tệp lần lượt lỗi giữa chừng).
+    for s in steps {
+        match s {
+            BatchStep::Rotate { degrees } if degrees.rem_euclid(90) != 0 => {
+                return Err(EngineError::Pdfium("xoay: góc phải là bội số 90".into()));
+            }
+            BatchStep::Encrypt { user_password, owner_password }
+                if user_password.is_empty() && owner_password.is_empty() =>
+            {
+                return Err(EngineError::Pdfium("mã hoá: chưa nhập mật khẩu".into()));
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 

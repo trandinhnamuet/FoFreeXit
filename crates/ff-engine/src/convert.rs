@@ -173,8 +173,10 @@ pub fn export_docx_pages(
     Ok(())
 }
 
+/// Escape cho XML + BỎ ký tự cấm trong XML 1.0 (PDFium trả \x02 cho dấu gạch
+/// nối mềm…) — một ký tự điều khiển trong document.xml là Word từ chối mở tệp.
 pub(crate) fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    crate::export::xml_text(s)
 }
 
 /// Zip tối giản, method STORE (0), đủ chuẩn để Word/LibreOffice/unzip đọc.
@@ -431,4 +433,14 @@ pub fn pdf_to_pptx_via_soffice(input: &Path, out_dir: &Path) -> Result<PathBuf, 
         return Err(EngineError::Pdfium("soffice không tạo được PPTX".into()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod xml_tests {
+    #[test]
+    fn xml_escape_drops_illegal_control_chars() {
+        // \x02 = gạch nối mềm PDFium trả về; Word từ chối document.xml chứa nó.
+        assert_eq!(super::xml_escape("a\u{2}b<c&d"), "ab&lt;c&amp;d");
+        assert_eq!(super::xml_escape("dòng 1\tTab\n"), "dòng 1\tTab\n");
+    }
 }

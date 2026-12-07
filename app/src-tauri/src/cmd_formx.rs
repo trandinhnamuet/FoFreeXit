@@ -323,7 +323,7 @@ pub async fn formx_import(input: String, data: String, output: String) -> Result
 }
 
 /// Đọc file dữ liệu form → danh sách giá trị (để nạp vào ô đang điền, chưa ghi file).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn formx_read_data(data: String) -> Result<Vec<(String, String, Vec<String>)>, String> {
     let v = ff_engine::read_form_data(Path::new(&data)).map_err(|e| e.to_string())?;
     Ok(v.into_iter().map(|f| (f.name, f.value, f.values)).collect())
