@@ -802,6 +802,7 @@ pub(crate) fn merge_page_contents(input: &Path, page_index: u16, out: &Path) -> 
     } else {
         return Ok(false);
     }
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(out).map_err(|e| EngineError::Pdfium(format!("gộp content stream: {e}")))?;
     Ok(true)
 }

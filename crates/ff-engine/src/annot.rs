@@ -154,6 +154,11 @@ pub fn apply_annotations(
     output: &Path,
     specs: &[AnnotSpec],
 ) -> Result<(), EngineError> {
+    // Ghi chú (/Contents) của markup: PDFium tạo annotation nhưng KHÔNG ghi
+    // /Contents → nhớ (trang, vị trí trong /Annots, nội dung) rồi ghi ở pass 2.
+    // PDFium luôn nối annotation mới vào CUỐI /Annots theo thứ tự tạo.
+    let mut markup_contents: Vec<(u16, usize, String)> = Vec::new();
+
     // ----- Pass 1: PDFium tạo markup/shape, luôn ghi ra `output` (kể cả copy) -----
     {
         let document = pdfium
@@ -170,8 +175,12 @@ pub fn apply_annotations(
                 .pages()
                 .get(page_index)
                 .map_err(|e| EngineError::Pdfium(format!("trang {page_index}: {e}")))?;
+            let start = page.annotations().len() as usize;
 
-            for spec in page_specs {
+            for (k, spec) in page_specs.into_iter().enumerate() {
+                if let Some(c) = spec.contents.as_deref().filter(|c| !c.is_empty()) {
+                    markup_contents.push((page_index, start + k, c.to_string()));
+                }
                 let color =
                     PdfColor::new(spec.color[0], spec.color[1], spec.color[2], spec.color[3]);
                 let annots = page.annotations_mut();
@@ -235,12 +244,55 @@ pub fn apply_annotations(
             .map_err(|e| EngineError::Pdfium(format!("lưu file: {}", crate::pdfium_msg(&e))))?;
     }
 
-    // ----- Pass 2: lopdf ghi FreeText/Note với định dạng đầy đủ -----
+    // ----- Pass 2: lopdf ghi ghi chú của markup + FreeText/Note định dạng đầy đủ -----
     let text: Vec<&AnnotSpec> = specs.iter().filter(|s| is_text_kind(s.kind)).collect();
-    if !text.is_empty() {
-        add_text_annotations(output, &text)?;
+    if !text.is_empty() || !markup_contents.is_empty() {
+        add_text_annotations(output, &text, &markup_contents)?;
     }
     Ok(())
+}
+
+/// Ghi /Contents cho annotation thứ `idx` trong /Annots của trang (0-based).
+fn set_annot_contents(doc: &mut LoDoc, page_id: ObjectId, idx: usize, text: &str) {
+    let target = {
+        let Ok(page) = doc.get_dictionary(page_id) else { return };
+        let arr = match page.get(b"Annots") {
+            Ok(LoObj::Reference(r)) => doc.get_object(*r).and_then(|o| o.as_array()).ok(),
+            Ok(LoObj::Array(a)) => Some(a),
+            _ => None,
+        };
+        match arr.and_then(|a| a.get(idx)) {
+            Some(LoObj::Reference(id)) => Some(*id),
+            Some(LoObj::Dictionary(_)) => None,
+            _ => return,
+        }
+    };
+    match target {
+        Some(id) => {
+            if let Ok(d) = doc.get_object_mut(id).and_then(|o| o.as_dict_mut()) {
+                d.set("Contents", pdf_text_string(text));
+            }
+        }
+        // Annotation khai báo trực tiếp (inline) trong mảng /Annots của trang.
+        None => {
+            let annots = match doc.get_dictionary(page_id).and_then(|p| p.get(b"Annots")) {
+                Ok(LoObj::Reference(r)) => Some(*r),
+                _ => None,
+            };
+            let arr = match annots {
+                Some(r) => doc.get_object_mut(r).and_then(|o| o.as_array_mut()).ok(),
+                None => doc
+                    .get_object_mut(page_id)
+                    .and_then(|o| o.as_dict_mut())
+                    .and_then(|p| p.get_mut(b"Annots"))
+                    .and_then(|o| o.as_array_mut())
+                    .ok(),
+            };
+            if let Some(LoObj::Dictionary(d)) = arr.and_then(|a| a.get_mut(idx)) {
+                d.set("Contents", pdf_text_string(text));
+            }
+        }
+    }
 }
 
 // ---- Ghi FreeText/Note bằng lopdf (giữ định dạng qua /DA + /DR) ----
@@ -635,9 +687,30 @@ pub(crate) fn build_unicode_ap(
 
 // ---- Orchestration ----
 
-fn add_text_annotations(path: &Path, specs: &[&AnnotSpec]) -> Result<(), EngineError> {
+fn add_text_annotations(
+    path: &Path,
+    specs: &[&AnnotSpec],
+    markup_contents: &[(u16, usize, String)],
+) -> Result<(), EngineError> {
     let mut doc =
         LoDoc::load(path).map_err(|e| EngineError::Pdfium(format!("lopdf load: {e}")))?;
+
+    // Ghi chú của Highlight/Underline/Strikeout/Square (PDFium không ghi /Contents).
+    // Làm TRƯỚC khi nối FreeText/Note để chỉ số /Annots còn đúng.
+    if !markup_contents.is_empty() {
+        let pages = doc.get_pages();
+        for (page_index, idx, text) in markup_contents {
+            if let Some(&pid) = pages.get(&(*page_index as u32 + 1)) {
+                set_annot_contents(&mut doc, pid, *idx, text);
+            }
+        }
+    }
+    if specs.is_empty() {
+        crate::pdfobj::sync_max_id(&mut doc);
+        doc.save(path)
+            .map_err(|e| EngineError::Pdfium(format!("lopdf save: {e}")))?;
+        return Ok(());
+    }
 
     let type1 = ensure_type1_fonts(&mut doc);
 
@@ -679,6 +752,7 @@ fn add_text_annotations(path: &Path, specs: &[&AnnotSpec]) -> Result<(), EngineE
         attach_annot(&mut doc, page_id, annot_id)?;
     }
 
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(path)
         .map_err(|e| EngineError::Pdfium(format!("lopdf save: {e}")))?;
     Ok(())

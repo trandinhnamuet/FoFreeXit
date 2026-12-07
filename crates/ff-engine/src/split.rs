@@ -168,7 +168,7 @@ pub fn split_by_bookmarks(
     base_name: &str,
     password: Option<&str>,
 ) -> Result<Vec<PathBuf>, EngineError> {
-    let doc = Document::load(input).map_err(|e| EngineError::Pdfium(format!("đọc bookmark: {e}")))?;
+    let doc = crate::pdfobj::load(input)?;
     let count = doc.get_pages().len() as u32;
     let tree = read_outline_doc(&doc);
     drop(doc);
@@ -254,7 +254,7 @@ pub fn plan_split_by_size(input: &Path, max_bytes: u64) -> Result<Vec<(u16, u16)
     if max_bytes == 0 {
         return Err(EngineError::Pdfium("dung lượng tối đa phải > 0".into()));
     }
-    let doc = Document::load(input).map_err(|e| EngineError::Pdfium(format!("đọc tệp: {e}")))?;
+    let doc = crate::pdfobj::load(input)?;
     let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
     const OVERHEAD: u64 = 2048;
     let mut ranges = Vec::new();

@@ -518,7 +518,7 @@ pub async fn docprops_read(path: String, original: Option<String>) -> Result<Doc
     blocking(move || {
         let pdfium = crate::pdfium().ok();
         let orig = original.map(PathBuf::from);
-        let p = ff_engine::read_properties(pdfium.as_ref(), Path::new(&path), orig.as_deref()).map_err(es)?;
+        let p = ff_engine::read_properties(pdfium, Path::new(&path), orig.as_deref()).map_err(es)?;
         Ok(DocPropsDto {
             title: p.title,
             author: p.author,

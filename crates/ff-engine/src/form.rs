@@ -21,10 +21,6 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::EngineError;
 
-fn le<E: std::fmt::Display>(ctx: &str) -> impl Fn(E) -> EngineError + '_ {
-    move |e| EngineError::Pdfium(format!("form {ctx}: {e}"))
-}
-
 /// Loại field rút gọn cho UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FieldKind {
@@ -302,7 +298,7 @@ pub(crate) fn effective_ft(doc: &Document, dict: &Dictionary) -> Option<Vec<u8>>
 
 /// Liệt kê mọi field của form.
 pub fn list_form_fields(input: &Path) -> Result<Vec<FormField>, EngineError> {
-    let doc = Document::load(input).map_err(le("load"))?;
+    let doc = crate::pdfobj::load(input)?;
     let wmap = widget_page_map(&doc);
     let mut out = Vec::new();
     for (id, name, mut dict) in collect_fields(&doc) {
@@ -846,6 +842,7 @@ fn with_generated_appearances(input: &Path) -> Option<std::path::PathBuf> {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     let tmp = std::env::temp_dir().join(format!("ff_flatten_ap_{}_{nanos}.pdf", std::process::id()));
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(&tmp).ok()?;
     Some(tmp)
 }

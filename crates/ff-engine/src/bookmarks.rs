@@ -50,7 +50,9 @@ pub(crate) fn lopdf_err(what: &str, e: impl std::fmt::Display) -> EngineError {
 }
 
 pub(crate) fn load_doc(input: &Path) -> Result<Document, EngineError> {
-    let doc = Document::load(input).map_err(|e| lopdf_err("mở PDF (lopdf)", e))?;
+    // File có xref/trailer lệch (lopdf khắt khe, PDFium/Acrobat tự sửa) →
+    // chuẩn hoá qua QPDF rồi đọc lại, để bảng Bookmark không báo lỗi.
+    let doc = crate::pdfobj::load(input)?;
     if doc.is_encrypted() {
         return Err(EngineError::Pdfium(
             "tài liệu đang mã hoá — hãy gỡ mật khẩu trước khi sửa bookmark/liên kết".into(),
@@ -332,6 +334,7 @@ fn read_item(doc: &Document, pages: &HashMap<ObjectId, u32>, d: &Dictionary, see
 pub fn set_outline(input: &Path, output: &Path, tree: &[Bookmark]) -> Result<(), EngineError> {
     let mut doc = load_doc(input)?;
     write_outline_doc(&mut doc, tree)?;
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(output).map_err(|e| lopdf_err("lưu PDF", e))?;
     Ok(())
 }

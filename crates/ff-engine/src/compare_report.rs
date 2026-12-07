@@ -678,6 +678,7 @@ pub fn export_compare_report(
         }
         pages.set("Count", LoObj::Integer(count + cover_ids.len() as i64));
     }
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(output).map_err(|e| EngineError::Pdfium(format!("lưu báo cáo: {e}")))?;
 
     Ok(ReportStats { cover_pages: cover.len(), annotations: specs.len(), links })

@@ -67,7 +67,7 @@ pub use edit::{apply_edits, extract_image, flatten_form_xobjects, font_data, lis
 // ShapeKind/ShapeSpec của editobj (hình vẽ trong nội dung trang) trùng tên với
 // annot_ext (chú thích) → re-export với tiền tố Edit.
 pub use editobj::{ArrangeMode, PathStyle, ShapeKind as EditShapeKind, ShapeSpec as EditShapeSpec};
-pub use meta::{outline, page_dims, strip_metadata, OutlineItem, PageDim};
+pub use meta::{doc_overview, outline, page_dims, strip_metadata, OutlineItem, PageDim};
 pub use organize::{
     build_document, delete_pages, extract_pages, identity_plan, merge_files, rotate_pages,
     split_by_page_count, PagePlanEntry, PageSource,

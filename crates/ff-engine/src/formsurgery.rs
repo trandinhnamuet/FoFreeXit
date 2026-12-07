@@ -114,7 +114,7 @@ pub(crate) fn delete_form_text_ops(
     jobs: &[SurgeryJob],
     output: &Path,
 ) -> Result<(), EngineError> {
-    let mut doc = LoDoc::load(input).map_err(le)?;
+    let mut doc = crate::pdfobj::load(input)?;
     let pages = doc.get_pages();
     let page_id = *pages
         .get(&(page_index as u32 + 1))
@@ -230,6 +230,7 @@ pub(crate) fn delete_form_text_ops(
         stream.set_content(encoded);
     }
 
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(output).map_err(le)?;
     Ok(())
 }

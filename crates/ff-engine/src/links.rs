@@ -219,6 +219,7 @@ pub fn save_outline_and_links(
     if let Some(t) = tree {
         write_outline_doc(&mut doc, t)?;
     }
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(output).map_err(|e| lopdf_err("lưu PDF", e))?;
     Ok(())
 }

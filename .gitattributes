@@ -1,0 +1,13 @@
+# PDF là tệp NHỊ PHÂN: offset trong bảng xref tính theo byte. Để git tự đổi
+# LF ↔ CRLF (core.autocrlf trên Windows) làm lệch mọi offset → xref hỏng,
+# lopdf/qpdf báo lỗi (bảng Bookmark lỗi khi mở corpus/sample-multipage.pdf).
+*.pdf  binary
+*.fdf  binary
+*.p12  binary
+*.pfx  binary
+*.ttf  binary
+*.otf  binary
+*.png  binary
+*.jpg  binary
+*.ico  binary
+*.icns binary

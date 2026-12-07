@@ -132,7 +132,7 @@ pub struct SigFieldDto {
     signed: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn signx_list_fields(input: String) -> Result<Vec<SigFieldDto>, String> {
     // Tài liệu lopdf không đọc được → coi như không có ô chữ ký.
     let fields = ff_engine::list_signature_fields(Path::new(&input)).unwrap_or_default();
@@ -427,7 +427,7 @@ pub fn batch_pick_files(app: tauri::AppHandle) -> Vec<String> {
 }
 
 /// Liệt kê PDF trong thư mục (tuỳ chọn đệ quy), sắp theo tên.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn batch_list_folder(dir: String, recursive: bool) -> Result<Vec<String>, String> {
     fn walk(d: &Path, rec: bool, depth: u32, out: &mut Vec<String>) {
         let Ok(rd) = std::fs::read_dir(d) else { return };

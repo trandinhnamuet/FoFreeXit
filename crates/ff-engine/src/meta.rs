@@ -12,8 +12,8 @@ use crate::EngineError;
 /// xoá cả THAM CHIẾU lẫn OBJECT đích để nội dung không còn nằm trong file.
 /// Thao tác tầng PDF object qua lopdf; file mã hoá cần gỡ mật khẩu trước.
 pub fn strip_metadata(input: &Path, output: &Path) -> Result<(), EngineError> {
-    let mut doc = lopdf::Document::load(input)
-        .map_err(|e| EngineError::Pdfium(format!("lopdf load: {e}")))?;
+    // pdfobj::load: xref/trailer lệch → chuẩn hoá qua qpdf rồi mở lại.
+    let mut doc = crate::pdfobj::load(input)?;
 
     // /Info: gỡ tham chiếu trong trailer + xoá object đích.
     if let Ok(id) = doc.trailer.get(b"Info").and_then(|o| o.as_reference()) {
@@ -36,9 +36,9 @@ pub fn strip_metadata(input: &Path, output: &Path) -> Result<(), EngineError> {
         }
     }
 
-    doc.save(output)
-        .map_err(|e| EngineError::Pdfium(format!("lopdf save: {e}")))?;
-    Ok(())
+    // Object vừa xoá thường là object số lớn nhất (/Info hay nằm cuối) → đồng
+    // bộ max_id để trailer /Size khớp số object thật (qpdf --check sạch).
+    crate::pdfobj::save(&mut doc, output)
 }
 
 /// Kích thước một trang theo điểm PDF (points, 1/72 inch).
@@ -103,7 +103,23 @@ pub fn page_dims(
     let document = pdfium
         .load_pdf_from_file(input, password)
         .map_err(|e| EngineError::Pdfium(e.to_string()))?;
+    Ok(dims_of(&document))
+}
 
+/// Kích thước mọi trang + outline trong MỘT lần mở tệp (mở tài liệu trên
+/// viewer: trước đây `page_dims` + `outline` phân tích file 2 lần).
+pub fn doc_overview(
+    pdfium: &Pdfium,
+    input: &Path,
+    password: Option<&str>,
+) -> Result<(Vec<PageDim>, Vec<OutlineItem>), EngineError> {
+    let document = pdfium
+        .load_pdf_from_file(input, password)
+        .map_err(|e| EngineError::Pdfium(e.to_string()))?;
+    Ok((dims_of(&document), outline_of(&document)))
+}
+
+fn dims_of(document: &PdfDocument) -> Vec<PageDim> {
     let mut dims = Vec::new();
     for (i, page) in document.pages().iter().enumerate() {
         let width_pt = page.width().value;
@@ -133,7 +149,7 @@ pub fn page_dims(
             box_height: box_top - box_bottom,
         });
     }
-    Ok(dims)
+    dims
 }
 
 /// Lấy outline (bookmarks) dạng phẳng theo thứ tự duyệt sâu (DFS).
@@ -145,7 +161,10 @@ pub fn outline(
     let document = pdfium
         .load_pdf_from_file(input, password)
         .map_err(|e| EngineError::Pdfium(e.to_string()))?;
+    Ok(outline_of(&document))
+}
 
+fn outline_of(document: &PdfDocument) -> Vec<OutlineItem> {
     let mut items = Vec::new();
     for bookmark in document.bookmarks().iter() {
         let title = bookmark.title().unwrap_or_default();
@@ -159,5 +178,5 @@ pub fn outline(
             level: 0,
         });
     }
-    Ok(items)
+    items
 }

@@ -170,6 +170,7 @@ pub(crate) fn save_lodoc(loaded: &mut Loaded, output: &Path) -> Result<(), Engin
     }
     let tmp = output.with_extension(format!("ffpm{}.tmp", unique()));
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    crate::pdfobj::sync_max_id(doc);
     let written = doc.save_to(&mut f);
     drop(f);
     if let Err(e) = written {

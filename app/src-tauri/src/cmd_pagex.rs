@@ -281,7 +281,7 @@ fn render_preview(
 ) -> Result<String, String> {
     let pdfium = crate::pdfium()?;
     let tmp = temp_preview(tag);
-    let r = job(&pdfium, Path::new(input), &tmp).map_err(|e| e.to_string());
+    let r = job(pdfium, Path::new(input), &tmp).map_err(|e| e.to_string());
     let out = r.and_then(|_| crate::render_temp_page(&pdfium, &tmp, 0, width));
     let _ = std::fs::remove_file(&tmp);
     out

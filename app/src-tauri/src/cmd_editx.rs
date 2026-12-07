@@ -138,7 +138,7 @@ pub fn obj_extra(o: &ff_engine::ObjectInfo) -> ObjExtraDto {
 }
 
 /// Lưu ảnh gốc của image object ra PNG (Foxit "Lưu ảnh thành..."). Trả về [rộng, cao] px.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn editx_extract_image(
     path: String,
     page: u16,

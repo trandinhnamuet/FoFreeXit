@@ -22,7 +22,9 @@ serde_json = "1"
 base64 = "0.22"
 image = "0.25"
 # Đồng bộ feature với ff-engine (xem chú thích ở crates/ff-engine/Cargo.toml).
-pdfium-render = { version = "0.8", default-features = false, features = ["pdfium_7350", "thread_safe", "image"] }
+# `sync` (cần `thread_safe`): Pdfium là Send + Sync → app giữ 1 instance dùng
+# chung cho cả tiến trình (main.rs::pdfium), không nạp/huỷ thư viện mỗi lệnh.
+pdfium-render = { version = "0.8", default-features = false, features = ["pdfium_7350", "thread_safe", "sync", "image"] }
 lopdf = "0.36"
 # Giải nén gói runtime nhúng trong exe (src/runtime.rs).
 flate2 = "1"

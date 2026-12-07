@@ -4,15 +4,9 @@
 
 use std::path::Path;
 
-use lopdf::Document;
-
 use crate::form::FieldKind;
 use crate::formx::{self, FillValue};
 use crate::EngineError;
-
-fn le<E: std::fmt::Display>(ctx: &str) -> impl Fn(E) -> EngineError + '_ {
-    move |e| EngineError::Pdfium(format!("form {ctx}: {e}"))
-}
 
 fn ext_of(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
@@ -74,7 +68,7 @@ impl Node {
 }
 
 fn collect(input: &Path) -> Result<Vec<(String, FieldKind, Vec<String>)>, EngineError> {
-    let doc = Document::load(input).map_err(le("load"))?;
+    let doc = crate::pdfobj::load(input)?;
     Ok(formx::field_values(&doc))
 }
 

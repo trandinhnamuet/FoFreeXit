@@ -1293,6 +1293,7 @@ pub fn apply_shape_annotations(
     let mut doc = load_lo(pdfium, input)?;
     let date = meta_date(meta);
     add_shapes(&mut doc, shapes, meta, &date)?;
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(output).map_err(perr("lopdf save"))?;
     Ok(())
 }
@@ -1733,6 +1734,7 @@ pub fn update_annotations(
 ) -> Result<(), EngineError> {
     let mut doc = load_lo(pdfium, input)?;
     modify_doc(&mut doc, updates, &[], &meta_date(meta))?;
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(output).map_err(perr("lopdf save"))?;
     Ok(())
 }
@@ -1741,6 +1743,7 @@ pub fn update_annotations(
 pub fn delete_annotations(pdfium: &Pdfium, input: &Path, output: &Path, targets: &[AnnotRef]) -> Result<(), EngineError> {
     let mut doc = load_lo(pdfium, input)?;
     modify_doc(&mut doc, &[], targets, &pdf_date_now())?;
+    crate::pdfobj::sync_max_id(&mut doc);
     doc.save(output).map_err(perr("lopdf save"))?;
     Ok(())
 }
@@ -1777,6 +1780,7 @@ pub fn save_annotations(
             // Trả lời thêm vào CUỐI /Annots → chỉ số các annotation có sẵn không đổi.
             add_replies(&mut doc, &req.replies, &req.meta, &date)?;
             modify_doc(&mut doc, &req.updates, &req.deletes, &date)?;
+            crate::pdfobj::sync_max_id(&mut doc);
             doc.save(&tmp).map_err(perr("lopdf save"))?;
             src = &tmp;
         }
@@ -1803,6 +1807,7 @@ pub fn save_annotations(
             doc = load_lo(pdfium, src)?;
         }
         add_shapes(&mut doc, &req.shapes, &req.meta, &date)?;
+        crate::pdfobj::sync_max_id(&mut doc);
         doc.save(output).map_err(perr("lopdf save"))?;
         Ok(())
     })();

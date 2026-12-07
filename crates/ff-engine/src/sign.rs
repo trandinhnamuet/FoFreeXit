@@ -373,7 +373,7 @@ pub fn sign_pdf(
 
 /// Liệt kê ô chữ ký (/FT /Sig) của tài liệu.
 pub fn list_signature_fields(input: &Path) -> Result<Vec<SigFieldInfo>, EngineError> {
-    let doc = Document::load(input).map_err(eng("lopdf load"))?;
+    let doc = crate::pdfobj::load(input)?;
     let page_of = widget_pages(&doc);
     let mut out = Vec::new();
     for f in collect_sig_fields(&doc) {

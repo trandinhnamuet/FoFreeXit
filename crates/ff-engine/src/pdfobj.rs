@@ -38,8 +38,34 @@ pub(crate) fn load(input: &Path) -> Result<Document, EngineError> {
 }
 
 pub(crate) fn save(doc: &mut Document, output: &Path) -> Result<(), EngineError> {
+    sync_max_id(doc);
     doc.save(output).map_err(lerr("lopdf save"))?;
     Ok(())
+}
+
+/// lopdf ghi trailer `/Size = max_id + 1` nhưng KHÔNG tự hạ `max_id` khi
+/// object bị xoá (`prune_objects`, `objects.remove`) → `/Size` lớn hơn số
+/// object thật, `qpdf --check` báo "reported number of objects is not one plus
+/// the highest object number". Gọi ngay trước MỌI lần ghi bằng lopdf.
+///
+/// Bỏ qua object lopdf không ghi ra (ObjStm/XRef/Linearized) — y như writer.
+pub(crate) fn sync_max_id(doc: &mut Document) {
+    let skipped = |o: &Object| {
+        let ty = match o {
+            Object::Dictionary(d) => d.get(b"Type").ok(),
+            Object::Stream(s) => s.dict.get(b"Type").ok(),
+            _ => None,
+        };
+        matches!(ty, Some(Object::Name(n))
+            if n.as_slice() == b"ObjStm" || n.as_slice() == b"XRef" || n.as_slice() == b"Linearized")
+    };
+    let mut max = 0u32;
+    for (&(id, _), o) in doc.objects.iter() {
+        if id > max && !skipped(o) {
+            max = id;
+        }
+    }
+    doc.max_id = max;
 }
 
 /// Theo tham chiếu (nhiều tầng) tới object thật.

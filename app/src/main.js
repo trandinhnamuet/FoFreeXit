@@ -339,13 +339,69 @@ async function boot() {
   } catch (_) { /* chạy ngoài Tauri (harness test) */ }
   // Nếu app được mở qua "Open with FoFreeXit" / double-click file PDF trong
   // Explorer, Windows truyền đường dẫn file qua command-line — ưu tiên mở nó.
-  const fromExplorer = await invoke("initial_file");
+  const [fromExplorer, sample] = await Promise.all([
+    invoke("initial_file").catch(() => null),
+    invoke("default_pdf").catch(() => null), // chỉ bản dev mới có file mẫu
+  ]);
   const splash = $("bootSplash");
   if (splash) {
     splash.classList.add("hide");
     setTimeout(() => splash.remove(), 400);
   }
-  loadDocument(fromExplorer || (await invoke("default_pdf")));
+  const first = fromExplorer || sample;
+  if (!first) { showStartScreen(); return; }
+  const r = await loadDocument(first);
+  if (r !== "ok" && !state.path) showStartScreen(true);
+}
+
+// ---------- Màn hình Bắt đầu (chưa mở tài liệu) ----------
+// Mở app không kèm tệp (bản portable) → như Foxit: nút Mở tệp + Tệp gần đây,
+// thay vì báo lỗi "không tìm thấy tệp mẫu" và hiện 0 trang.
+function readRecentFiles() {
+  try {
+    const v = JSON.parse(localStorage.getItem("ff.recent") || "[]");
+    return Array.isArray(v) ? v.filter((p) => typeof p === "string" && p).slice(0, 8) : [];
+  } catch (_) { return []; }
+}
+function showStartScreen(keepStatus = false) {
+  if (state.path) return;
+  const box = $("pages");
+  const recent = readRecentFiles();
+  box.innerHTML = `
+    <div class="start-screen">
+      <div class="start-card">
+        <svg class="start-mark" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="2" width="18" height="20" rx="4" fill="var(--accent)"/>
+          <path d="M8.5 7.5h7M8.5 11.5h5M8.5 7.5v9" stroke="#fff" stroke-width="2" stroke-linecap="round" fill="none"/>
+        </svg>
+        <h2>${t("viewer.startTitle")}</h2>
+        <button class="primary start-open"><i data-icon="folder-open"></i>${t("viewer.startOpen")}</button>
+        <p class="muted">${t("viewer.startDrop")}</p>
+        ${recent.length ? `<div class="start-recent">
+          <div class="start-recent-h">${t("viewer.startRecent")}</div>
+          ${recent.map((p) => `<button class="start-recent-item" data-path="${escapeHtml(p)}" title="${escapeHtml(p)}">
+            <i data-icon="file-pdf"></i><span>${escapeHtml(shortName(p))}</span></button>`).join("")}
+        </div>` : ""}
+      </div>
+    </div>`;
+  if (typeof applyIcons === "function") applyIcons(box);
+  box.querySelector(".start-open").addEventListener("click", () => $("openBtn").click());
+  box.querySelectorAll(".start-recent-item").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const path = b.dataset.path;
+      const r = await loadDocument(path);
+      if (r === "missing") {
+        try {
+          const list = JSON.parse(localStorage.getItem("ff.recent") || "[]");
+          localStorage.setItem("ff.recent", JSON.stringify(
+            list.filter((p) => String(p).toLowerCase() !== path.toLowerCase())));
+        } catch (_) {}
+        showStartScreen(true);
+      }
+    });
+  });
+  $("pageTotal").textContent = "—";
+  if (!keepStatus) $("status").textContent = t("viewer.startStatus");
 }
 
 async function openFile() {
@@ -417,28 +473,77 @@ function zoomKey() {
   return state.zoom.toFixed(3);
 }
 
+// ---------- Hàng đợi render ----------
+// Cuộn nhanh qua tài liệu lớn từng bắn HÀNG TRĂM lệnh render cùng lúc (mỗi
+// trang lướt qua 1 lệnh) → backend nghẽn, trang đang xem phải chờ hết các
+// trang đã lướt qua. Hàng đợi: chạy tối đa RENDER_CONCURRENCY lệnh, ưu tiên
+// trang gần trang hiện tại, thumbnail xếp sau; việc đã lỗi thời (trang đã cuộn
+// khỏi vùng nhìn, đổi tài liệu/zoom) bị bỏ trước khi gửi xuống backend.
+const RENDER_CONCURRENCY = 2;
+const RENDER_SKIPPED = Symbol("render-skipped");
+const renderQueue = [];
+let renderActive = 0;
+let renderSeq = 0;
+function scheduleRender(prio, alive, run) {
+  return new Promise((resolve, reject) => {
+    renderQueue.push({ prio, alive, run, resolve, reject, seq: ++renderSeq });
+    pumpRender();
+  });
+}
+function pumpRender() {
+  while (renderActive < RENDER_CONCURRENCY && renderQueue.length) {
+    let best = 0;
+    for (let i = 1; i < renderQueue.length; i++) {
+      const a = renderQueue[i], b = renderQueue[best];
+      if (a.prio() < b.prio() || (a.prio() === b.prio() && a.seq < b.seq)) best = i;
+    }
+    const job = renderQueue.splice(best, 1)[0];
+    if (!job.alive()) { job.resolve(RENDER_SKIPPED); continue; }
+    renderActive++;
+    Promise.resolve()
+      .then(job.run)
+      .then(job.resolve, job.reject)
+      .finally(() => { renderActive--; pumpRender(); });
+  }
+}
+
 async function renderSlot(idx) {
   const slot = state.slots[idx];
   if (!slot) return;
   if (slot.dataset.renderedZoom === zoomKey()) return; // đã render ở zoom này
-  slot.dataset.renderedZoom = zoomKey();
+  const key = zoomKey();
+  slot.dataset.renderedZoom = key;
+  const docPath = state.path;
+  const token = (slot._renderToken = (slot._renderToken || 0) + 1);
+  // Lần render mới hơn của cùng trang (zoom/ẩn chú thích đổi) đã thay thế.
+  const current = () =>
+    state.path === docPath && state.slots[idx] === slot && slot._renderToken === token;
 
   const p = state.pages[idx];
   const renderWidth = Math.round(p.widthPt * PT_PER_PX * state.zoom * DPR);
   try {
-    // Chú thích có sẵn đang sửa/xoá: render ẩn chúng (lớp preview vẽ thay).
-    const hide = window.AnnotExt ? AnnotExt.hiddenIndices(idx) : [];
-    slot.dataset.hideKey = hide.join(",");
-    const dataUrl = hide.length
-      ? await invoke("annot_render_page", { path: state.path, page: idx, width: renderWidth, hide })
-      : await invoke("render_page", {
-      path: state.path,
-      page: idx,
-      width: renderWidth,
-    });
+    const dataUrl = await scheduleRender(
+      () => Math.abs(idx - state.current),
+      () => current() && state.visible.has(idx),
+      () => {
+        // Chú thích có sẵn đang sửa/xoá: render ẩn chúng (lớp preview vẽ thay).
+        const hide = window.AnnotExt ? AnnotExt.hiddenIndices(idx) : [];
+        slot.dataset.hideKey = hide.join(",");
+        return hide.length
+          ? invoke("annot_render_page", { path: docPath, page: idx, width: renderWidth, hide })
+          : invoke("render_page", { path: docPath, page: idx, width: renderWidth });
+      },
+    );
+    if (dataUrl === RENDER_SKIPPED) {
+      // Trang đã cuộn khỏi vùng nhìn trước khi tới lượt → render lại khi quay lại.
+      if (current()) slot.dataset.renderedZoom = "";
+      return;
+    }
+    if (!current()) return; // kết quả lỗi thời — bản render mới hơn sẽ vẽ
     let img = slot.querySelector("img");
     if (!img) {
       img = document.createElement("img");
+      img.decoding = "async"; // giải mã PNG ngoài luồng chính → cuộn không giật
       slot.insertBefore(img, slot.firstChild);
     }
     img.src = dataUrl;
@@ -447,6 +552,7 @@ async function renderSlot(idx) {
     buildTextLayer(idx);
     drawAnnotsForPage(idx);
   } catch (e) {
+    if (!current()) return; // lỗi của tài liệu/lần render cũ — bỏ qua
     slot.dataset.renderedZoom = ""; // cho phép thử lại
     $("status").textContent = t("viewer.errRender", { n: idx + 1, e });
   }
@@ -609,14 +715,24 @@ function buildThumbnails() {
 
 function onThumbIntersect(entries) {
   for (const e of entries) {
-    if (!e.isIntersecting) continue;
     const el = e.target;
+    el._inView = e.isIntersecting;
+    if (!e.isIntersecting) continue;
     if (el.dataset.loaded) continue;
     el.dataset.loaded = "1";
     const idx = Number(el.dataset.index);
-    invoke("render_page", { path: state.path, page: idx, width: 150 })
+    const docPath = state.path;
+    // Thumbnail xếp SAU trang chính trong hàng đợi render; đã cuộn khỏi khung
+    // trước khi tới lượt thì bỏ (render lại khi cuộn tới lần nữa).
+    scheduleRender(
+      () => 1e6 + Math.abs(idx - state.current),
+      () => state.path === docPath && el.isConnected && el._inView,
+      () => invoke("render_page", { path: docPath, page: idx, width: 150 }),
+    )
       .then((url) => {
+        if (url === RENDER_SKIPPED || state.path !== docPath) { el.dataset.loaded = ""; return; }
         const img = el.querySelector("img");
+        img.decoding = "async";
         img.src = url;
         img.style.height = ""; // trả lại auto theo tỉ lệ
         el.style.minHeight = "";

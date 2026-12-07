@@ -279,7 +279,7 @@ fn map_update(u: UpdateDto) -> AnnotUpdate {
 }
 
 /// Danh sách chú thích có sẵn trong file (kèm chi tiết để hiển thị/sửa).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn annot_list_detailed(path: String) -> Result<Vec<AnnotDetailDto>, String> {
     let pdfium = crate::pdfium()?;
     ff_engine::list_annotations_detailed(&pdfium, Path::new(&path))
@@ -327,7 +327,6 @@ pub fn annot_save(
         }
         e.to_string()
     })?;
-    drop(pdfium);
     if same {
         std::fs::rename(&target, &output).map_err(|e| {
             let _ = std::fs::remove_file(&target);
@@ -338,15 +337,12 @@ pub fn annot_save(
 }
 
 /// Render trang nhưng ẩn các annotation đang sửa/xoá trên UI (chỉ số /Annots).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn annot_render_page(path: String, page: u16, width: u32, hide: Vec<usize>) -> Result<String, String> {
     let pdfium = crate::pdfium()?;
     let img = ff_engine::render_page_hiding(&pdfium, Path::new(&path), page, width, &hide)
         .map_err(|e| e.to_string())?;
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(buf.get_ref());
-    Ok(format!("data:image/png;base64,{b64}"))
+    crate::png_data_url(&img)
 }
 
 /// Tên tác giả mặc định = tên người dùng hệ điều hành.
@@ -376,7 +372,7 @@ pub struct ImagePreview {
     height: u32,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn annot_image_preview(path: String) -> Result<ImagePreview, String> {
     let img = image::open(&path).map_err(|e| format!("không đọc được ảnh: {e}"))?;
     let (w, h) = (img.width(), img.height());

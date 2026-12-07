@@ -1,7 +1,6 @@
 // Ẩn cửa sổ console trên Windows ở bản release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::io::Cursor;
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -37,9 +36,27 @@ fn ensure_pdfium_env() {
 
 mod cmd_annot;
 
-pub(crate) fn pdfium() -> Result<pdfium_render::prelude::Pdfium, String> {
+/// PDFium DÙNG CHUNG cho cả tiến trình, khởi tạo 1 lần và không bao giờ huỷ.
+///
+/// Trước đây mỗi lệnh tự `bind_pdfium()`: nạp lại pdfium.dll + FPDF_InitLibrary,
+/// rồi khi drop gọi FPDF_DestroyLibrary + gỡ DLL — tốn thời gian ở MỌI lần
+/// render/tìm/mở, và 2 luồng chạy song song (render + tác vụ nền) có thể huỷ
+/// trạng thái PDFium của nhau. pdfium-render (feature `thread_safe` + `sync`)
+/// khoá từng lời gọi FFI nên dùng chung 1 instance giữa các luồng là an toàn.
+static PDFIUM: std::sync::OnceLock<pdfium_render::prelude::Pdfium> = std::sync::OnceLock::new();
+static PDFIUM_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn pdfium() -> Result<&'static pdfium_render::prelude::Pdfium, String> {
+    if let Some(p) = PDFIUM.get() {
+        return Ok(p);
+    }
+    let _guard = PDFIUM_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = PDFIUM.get() {
+        return Ok(p);
+    }
     ensure_pdfium_env();
-    ff_engine::bind_pdfium().map_err(|e| e.to_string())
+    let p = ff_engine::bind_pdfium().map_err(|e| e.to_string())?;
+    Ok(PDFIUM.get_or_init(|| p))
 }
 
 // ---- Kiểu dữ liệu trả về frontend ----
@@ -98,13 +115,13 @@ struct SearchHitMeta {
 // ---- Commands ----
 
 /// Mở tài liệu: trả số trang, kích thước từng trang, và outline.
-#[tauri::command]
+#[tauri::command(async)]
 fn open_document(path: String) -> Result<DocMeta, String> {
     let pdfium = pdfium()?;
     let p = PathBuf::from(&path);
 
-    let dims = ff_engine::page_dims(&pdfium, &p, None).map_err(|e| e.to_string())?;
-    let outline = ff_engine::outline(&pdfium, &p, None).map_err(|e| e.to_string())?;
+    // 1 lần phân tích file cho cả kích thước trang lẫn outline.
+    let (dims, outline) = ff_engine::doc_overview(pdfium, &p, None).map_err(|e| e.to_string())?;
 
     Ok(DocMeta {
         page_count: dims.len() as u16,
@@ -133,24 +150,40 @@ fn open_document(path: String) -> Result<DocMeta, String> {
 }
 
 /// Render một trang ra data URL PNG với chiều rộng `width` px.
-#[tauri::command]
+#[tauri::command(async)]
 fn render_page(path: String, page: u16, width: u32) -> Result<String, String> {
     let pdfium = pdfium()?;
     let p = PathBuf::from(&path);
     let rendered =
         ff_engine::render::render_page(&pdfium, &p, page, width, None).map_err(|e| e.to_string())?;
 
-    let mut buf = Cursor::new(Vec::new());
-    rendered
-        .image
-        .write_to(&mut buf, image::ImageFormat::Png)
+    png_data_url(&rendered.image)
+}
+
+/// Ảnh trang → data URL PNG. Nén mức NHANH (fdeflate): ảnh trang render ra
+/// liên tục khi cuộn/zoom nên tốc độ mã hoá quan trọng hơn vài % dung lượng —
+/// mức nén mặc định chậm gấp nhiều lần với trang khổ lớn / màn hình HiDPI.
+pub(crate) fn png_data_url(img: &image::DynamicImage) -> Result<String, String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let owned;
+    let rgba: &image::RgbaImage = match img {
+        image::DynamicImage::ImageRgba8(b) => b,
+        other => {
+            owned = other.to_rgba8();
+            &owned
+        }
+    };
+    let mut buf: Vec<u8> = Vec::with_capacity(rgba.as_raw().len() / 4);
+    PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub)
+        .write_image(rgba.as_raw(), rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8)
         .map_err(|e| e.to_string())?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(buf.get_ref());
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
     Ok(format!("data:image/png;base64,{b64}"))
 }
 
 /// Tìm chuỗi trong tài liệu.
-#[tauri::command]
+#[tauri::command(async)]
 fn search_document(
     path: String,
     query: String,
@@ -177,7 +210,7 @@ fn search_document(
 }
 
 /// Lấy text của một trang (cho chức năng copy).
-#[tauri::command]
+#[tauri::command(async)]
 fn page_text(path: String, page: u16) -> Result<String, String> {
     let pdfium = pdfium()?;
     let p = PathBuf::from(&path);
@@ -195,7 +228,7 @@ struct CharBoxMeta {
 }
 
 /// Hộp bao từng ký tự của một trang (dựng text-layer để chọn & copy).
-#[tauri::command]
+#[tauri::command(async)]
 fn page_text_layer(path: String, page: u16) -> Result<Vec<CharBoxMeta>, String> {
     let pdfium = pdfium()?;
     let p = PathBuf::from(&path);
@@ -280,7 +313,7 @@ fn default_font_size() -> f32 {
 }
 
 /// Tạo annotation theo specs rồi lưu sang `output`.
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_annotations(
     input: String,
     output: String,
@@ -330,14 +363,17 @@ fn apply_annotations(
     .map_err(|e| e.to_string())
 }
 
-/// Đường dẫn file PDF mẫu để mở khi khởi động.
+/// File PDF mẫu để mở khi khởi động — CHỈ bản build dev (chạy từ workspace,
+/// có `corpus/`). Bản portable/phát hành: `workspace_root()` là đường dẫn máy
+/// build (vd `D:\a\...` của CI) nên không bao giờ dùng; trả `None` → UI hiện
+/// màn hình Bắt đầu (Mở tệp / Tệp gần đây) như Foxit.
 #[tauri::command]
-fn default_pdf() -> String {
-    workspace_root()
-        .join("corpus")
-        .join("sample-multipage.pdf")
-        .to_string_lossy()
-        .into_owned()
+fn default_pdf() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let p = workspace_root().join("corpus").join("sample-multipage.pdf");
+    p.is_file().then(|| p.to_string_lossy().into_owned())
 }
 
 /// File PDF được truyền qua command-line (Explorer gọi `fofreexit-app.exe "C:\...\a.pdf"`
@@ -362,7 +398,7 @@ fn initial_file() -> Option<String> {
 /// Nếu PDFium không mở thẳng được `path` (file hỏng xref/trailer), dùng QPDF
 /// repair rồi trả về đường dẫn file tạm đã sửa — frontend mở lại bằng path đó.
 /// Trả về chính `path` nếu mở thẳng được (không cần repair).
-#[tauri::command]
+#[tauri::command(async)]
 fn ensure_openable(path: String, password: Option<String>) -> Result<String, String> {
     let pdfium = pdfium()?;
     let usable = ff_engine::ensure_openable(&pdfium, std::path::Path::new(&path), password.as_deref())
@@ -424,7 +460,7 @@ fn plan_entry_to_dto(e: &ff_engine::PagePlanEntry) -> PagePlanEntryDto {
 }
 
 /// Plan "giữ nguyên" — điểm khởi đầu cho UI Tổ chức trang khi mở 1 file.
-#[tauri::command]
+#[tauri::command(async)]
 fn organize_identity_plan(path: String, password: Option<String>) -> Result<Vec<PagePlanEntryDto>, String> {
     let pdfium = pdfium()?;
     let plan = ff_engine::identity_plan(&pdfium, std::path::Path::new(&path), password.as_deref())
@@ -434,7 +470,7 @@ fn organize_identity_plan(path: String, password: Option<String>) -> Result<Vec<
 
 /// Áp dụng 1 plan trang đầy đủ (chèn/xoá/xoay/đảo/thay/crop) — dựng tài liệu
 /// mới ghi ra `output`. `mainInput` dùng cho các khe `source: null`.
-#[tauri::command]
+#[tauri::command(async)]
 fn organize_apply(
     main_input: String,
     plan: Vec<PagePlanEntryDto>,
@@ -455,7 +491,7 @@ fn organize_apply(
 }
 
 /// Trích các trang `pages` (0-based, giữ thứ tự truyền vào) ra file mới.
-#[tauri::command]
+#[tauri::command(async)]
 fn organize_extract(
     input: String,
     pages: Vec<u16>,
@@ -474,7 +510,7 @@ fn organize_extract(
 }
 
 /// Trộn nhiều file PDF thành 1, theo đúng thứ tự `files`.
-#[tauri::command]
+#[tauri::command(async)]
 fn organize_merge(files: Vec<String>, output: String) -> Result<(), String> {
     let pdfium = pdfium()?;
     let paths: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
@@ -483,7 +519,7 @@ fn organize_merge(files: Vec<String>, output: String) -> Result<(), String> {
 
 /// Tách `input` thành nhiều file, mỗi file tối đa `pages_per_file` trang.
 /// Trả về danh sách đường dẫn đã ghi.
-#[tauri::command]
+#[tauri::command(async)]
 fn organize_split(
     input: String,
     pages_per_file: u16,
@@ -508,7 +544,7 @@ fn organize_split(
 /// "input" cho Watermark/Header-Footer khi người dùng đang có thay đổi tổ
 /// chức trang (chèn/xoá/đảo/xoay/crop) chưa lưu, để 2 thao tác đó thấy đúng
 /// trạng thái đang xem trên lưới, không phải file gốc còn trên đĩa.
-#[tauri::command]
+#[tauri::command(async)]
 fn organize_materialize(
     main_input: String,
     plan: Vec<PagePlanEntryDto>,
@@ -531,10 +567,7 @@ fn organize_materialize(
 
 pub(crate) fn render_temp_page(pdfium: &pdfium_render::prelude::Pdfium, path: &std::path::Path, page: u16, width: u32) -> Result<String, String> {
     let rendered = ff_engine::render::render_page(pdfium, path, page, width, None).map_err(|e| e.to_string())?;
-    let mut buf = Cursor::new(Vec::new());
-    rendered.image.write_to(&mut buf, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(buf.get_ref());
-    Ok(format!("data:image/png;base64,{b64}"))
+    png_data_url(&rendered.image)
 }
 
 // ---------- Phase 4: Sửa nội dung (Edit) ----------
@@ -563,7 +596,7 @@ struct ObjectInfoDto {
 }
 
 /// Liệt kê page object của 1 trang để UI vẽ overlay chỉnh sửa.
-#[tauri::command]
+#[tauri::command(async)]
 fn edit_list_objects(path: String, page: u16, password: Option<String>) -> Result<Vec<ObjectInfoDto>, String> {
     let pdfium = pdfium()?;
     let objs = ff_engine::list_objects(&pdfium, std::path::Path::new(&path), page, password.as_deref())
@@ -648,7 +681,7 @@ fn register_open_with() {}
 /// Bytes (base64) của font ĐÓNG GÓI theo app (Noto) — lưới đỡ WYSIWYG cho ô
 /// sửa: glyph không có trong subset nhúng (ký tự mới gõ) hay font không
 /// nhúng đều rơi về font này, KHÔNG rơi về font hệ điều hành.
-#[tauri::command]
+#[tauri::command(async)]
 fn app_font_data(kind: String) -> Result<String, String> {
     let name = match kind.as_str() {
         "sans-regular" => "NotoSans-Regular.ttf",
@@ -676,7 +709,7 @@ fn app_font_data(kind: String) -> Result<String, String> {
 
 /// Bytes font NHÚNG của 1 text run (base64) — UI đăng ký FontFace để ô sửa
 /// hiển thị đúng font tài liệu thay vì font hệ thống gần giống.
-#[tauri::command]
+#[tauri::command(async)]
 fn edit_font_data(path: String, page: u16, index: u16, password: Option<String>) -> Result<String, String> {
     let pdfium = pdfium()?;
     let data = ff_engine::font_data(&pdfium, std::path::Path::new(&path), page, index, password.as_deref())
@@ -803,7 +836,7 @@ fn edit_op_from_dto(d: EditOpDto) -> Result<ff_engine::EditOp, String> {
 }
 
 /// Áp các thao tác sửa nội dung lên trang `page`, ghi ra `output`.
-#[tauri::command]
+#[tauri::command(async)]
 fn edit_apply(
     input: String,
     page: u16,
@@ -827,7 +860,7 @@ fn edit_apply(
 /// Áp `ops` rồi ghi ra 1 file PDF tạm MỚI (duy nhất), trả về đường dẫn — dùng
 /// cho mô hình "materialize tức thì" ở UI: mỗi thao tác sửa tạo 1 bản làm việc
 /// mới để đọc lại object + render WYSIWYG, và để undo quay về bản trước.
-#[tauri::command]
+#[tauri::command(async)]
 fn edit_apply_to_temp(input: String, page: u16, ops: Vec<EditOpDto>, password: Option<String>) -> Result<String, String> {
     let pdfium = pdfium()?;
     let mapped: Vec<ff_engine::EditOp> = ops.into_iter().map(edit_op_from_dto).collect::<Result<_, String>>()?;
@@ -849,7 +882,7 @@ fn edit_apply_to_temp(input: String, page: u16, ops: Vec<EditOpDto>, password: O
 }
 
 /// Xem trước WYSIWYG: áp `ops` vào file tạm rồi render trang `page` ra PNG.
-#[tauri::command]
+#[tauri::command(async)]
 fn edit_preview(input: String, page: u16, ops: Vec<EditOpDto>, width: u32, password: Option<String>) -> Result<String, String> {
     let pdfium = pdfium()?;
     let mapped: Vec<ff_engine::EditOp> = ops.into_iter().map(edit_op_from_dto).collect::<Result<_, String>>()?;
@@ -873,7 +906,7 @@ struct RedactPageDto {
 
 /// Redact THẬT nhiều trang: áp tuần tự qua file tạm, trả tổng số object đã
 /// xoá/bôi đen.
-#[tauri::command]
+#[tauri::command(async)]
 fn redact_apply(
     input: String,
     areas: Vec<RedactPageDto>,
@@ -913,7 +946,7 @@ fn redact_apply(
 }
 
 /// Đặt mật khẩu + quyền hạn (AES-256 qua qpdf).
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 fn security_encrypt(
     input: String,
@@ -936,7 +969,7 @@ fn security_encrypt(
 }
 
 /// Gỡ mật khẩu (cần đúng password hiện tại).
-#[tauri::command]
+#[tauri::command(async)]
 fn security_decrypt(input: String, password: String, output: String) -> Result<(), String> {
     ff_engine::decrypt_remove_password(
         std::path::Path::new(&input),
@@ -948,7 +981,7 @@ fn security_decrypt(input: String, password: String, output: String) -> Result<(
 
 /// Xoá metadata nhận dạng (/Info + XMP). File lạ (trailer phi chuẩn) được
 /// chuẩn hoá qua qpdf trước khi lopdf xử lý.
-#[tauri::command]
+#[tauri::command(async)]
 fn security_strip_metadata(input: String, output: String) -> Result<(), String> {
     let inp = std::path::Path::new(&input);
     let out = std::path::Path::new(&output);
@@ -965,21 +998,21 @@ fn security_strip_metadata(input: String, output: String) -> Result<(), String> 
 }
 
 /// Lưu tối ưu: nén object stream + dọn object rác.
-#[tauri::command]
+#[tauri::command(async)]
 fn security_optimize(input: String, output: String) -> Result<(), String> {
     ff_engine::optimize_save(std::path::Path::new(&input), std::path::Path::new(&output))
         .map_err(|e| e.to_string())
 }
 
 /// Tạo Digital ID tự ký (RSA-2048) ghi ra file PEM.
-#[tauri::command]
+#[tauri::command(async)]
 fn sig_create_id(common_name: String, output: String) -> Result<(), String> {
     ff_engine::generate_self_signed_id(&common_name, std::path::Path::new(&output))
         .map_err(|e| e.to_string())
 }
 
 /// Ký số `input` bằng identity PEM, ghi ra `output`.
-#[tauri::command]
+#[tauri::command(async)]
 fn sig_sign(
     input: String,
     id_pem: String,
@@ -1009,7 +1042,7 @@ struct SignatureCheckDto {
 }
 
 /// Xác thực mọi chữ ký trong `input`.
-#[tauri::command]
+#[tauri::command(async)]
 fn sig_verify(input: String) -> Result<Vec<SignatureCheckDto>, String> {
     let checks =
         ff_engine::verify_signatures(std::path::Path::new(&input)).map_err(|e| e.to_string())?;
@@ -1047,7 +1080,7 @@ struct FormFieldDto {
 }
 
 /// Liệt kê field của form. Chuẩn hoá qua qpdf nếu lopdf không đọc thẳng được.
-#[tauri::command]
+#[tauri::command(async)]
 fn form_list(path: String) -> Result<Vec<FormFieldDto>, String> {
     let p = std::path::Path::new(&path);
     let fields = match ff_engine::list_form_fields(p) {
@@ -1093,7 +1126,7 @@ fn normalized_for_lopdf(input: &str) -> Result<(std::path::PathBuf, Option<std::
 }
 
 /// Điền form theo danh sách (tên, giá trị), ghi ra `output`.
-#[tauri::command]
+#[tauri::command(async)]
 fn form_fill(input: String, values: Vec<FieldValueDto>, output: String) -> Result<usize, String> {
     let (src, tmp) = normalized_for_lopdf(&input)?;
     let vals: Vec<ff_engine::FieldValue> = values
@@ -1109,7 +1142,7 @@ fn form_fill(input: String, values: Vec<FieldValueDto>, output: String) -> Resul
 }
 
 /// Flatten form (in giá trị vào trang, bỏ tương tác).
-#[tauri::command]
+#[tauri::command(async)]
 fn form_flatten(input: String, output: String, password: Option<String>) -> Result<(), String> {
     let pdfium = pdfium()?;
     ff_engine::flatten_form(
@@ -1135,7 +1168,7 @@ struct NewFieldDto {
 }
 
 /// Tạo field mới (text/checkbox/combo).
-#[tauri::command]
+#[tauri::command(async)]
 fn form_create(input: String, fields: Vec<NewFieldDto>, output: String) -> Result<(), String> {
     let (src, tmp) = normalized_for_lopdf(&input)?;
     let mapped: Vec<ff_engine::NewField> = fields
@@ -1162,7 +1195,7 @@ fn form_create(input: String, fields: Vec<NewFieldDto>, output: String) -> Resul
 }
 
 /// Xuất dữ liệu form ra FDF hoặc CSV theo phần mở rộng của `output`.
-#[tauri::command]
+#[tauri::command(async)]
 fn form_export(input: String, output: String) -> Result<(), String> {
     let p = std::path::Path::new(&output);
     let inp = std::path::Path::new(&input);
@@ -1174,7 +1207,7 @@ fn form_export(input: String, output: String) -> Result<(), String> {
 }
 
 /// Import FDF vào form, ghi ra `output`.
-#[tauri::command]
+#[tauri::command(async)]
 fn form_import_fdf(input: String, fdf: String, output: String) -> Result<usize, String> {
     let (src, tmp) = normalized_for_lopdf(&input)?;
     let r = ff_engine::import_fdf(&src, std::path::Path::new(&fdf), std::path::Path::new(&output))
@@ -1188,7 +1221,7 @@ fn form_import_fdf(input: String, fdf: String, output: String) -> Result<usize, 
 // ---------- Phase 7: OCR & Chuyển đổi ----------
 
 /// OCR toàn bộ tài liệu (Tesseract) → thêm lớp text ẩn, trả số từ nhận dạng.
-#[tauri::command]
+#[tauri::command(async)]
 fn ocr_run(input: String, lang: String, output: String) -> Result<usize, String> {
     let pdfium = pdfium()?;
     ff_engine::ocr_add_text_layer(
@@ -1203,7 +1236,7 @@ fn ocr_run(input: String, lang: String, output: String) -> Result<usize, String>
 }
 
 /// PDF → PNG mỗi trang theo DPI, trả danh sách file.
-#[tauri::command]
+#[tauri::command(async)]
 fn convert_images(input: String, out_dir: String, dpi: f32) -> Result<Vec<String>, String> {
     let pdfium = pdfium()?;
     ff_engine::export_images(
@@ -1218,7 +1251,7 @@ fn convert_images(input: String, out_dir: String, dpi: f32) -> Result<Vec<String
 }
 
 /// PDF → TXT.
-#[tauri::command]
+#[tauri::command(async)]
 fn convert_txt(input: String, output: String) -> Result<(), String> {
     let pdfium = pdfium()?;
     ff_engine::export_text(&pdfium, std::path::Path::new(&input), std::path::Path::new(&output), None)
@@ -1227,7 +1260,7 @@ fn convert_txt(input: String, output: String) -> Result<(), String> {
 
 /// PDF → DOCX. Ưu tiên LibreOffice (layout tốt hơn) nếu máy có; không có thì
 /// dùng bộ chuyển tự viết (text + bố cục cơ bản). Trả tên engine đã dùng.
-#[tauri::command]
+#[tauri::command(async)]
 fn convert_docx(input: String, output: String) -> Result<String, String> {
     let inp = std::path::Path::new(&input);
     let out = std::path::PathBuf::from(&output);
@@ -1252,7 +1285,7 @@ fn convert_docx(input: String, output: String) -> Result<String, String> {
 }
 
 /// Office (docx/xlsx/pptx/odt...) → PDF qua LibreOffice. Trả đường dẫn PDF.
-#[tauri::command]
+#[tauri::command(async)]
 fn office_convert(input: String, out_dir: String) -> Result<String, String> {
     ff_engine::office_to_pdf(std::path::Path::new(&input), std::path::Path::new(&out_dir))
         .map(|p| p.to_string_lossy().into_owned())
@@ -1324,7 +1357,7 @@ fn pick_save_pem(app: tauri::AppHandle) -> Option<String> {
 /// "Mở gói" mọi Form XObject của trang ra cấp trang (file Canva/Illustrator
 /// gói cả trang vào form — PDFium không ghi lại được stream form nên phải
 /// flatten trước khi sửa). Trả None nếu trang không có form (không tạo file).
-#[tauri::command]
+#[tauri::command(async)]
 fn edit_flatten_to_temp(input: String, page: u16, password: Option<String>) -> Result<Option<String>, String> {
     let pdfium = pdfium()?;
     let nanos = std::time::SystemTime::now()
@@ -1393,7 +1426,8 @@ fn pick_image(app: tauri::AppHandle) -> Option<String> {
 
 fn main() {
     // Bản 1 file: pdfium.dll/qpdf/fonts nhúng trong exe → giải nén ra
-    // %LOCALAPPDATA%\FoFreeXituntime\<id>\ rồi trỏ engine tới đó (biến môi
+    // %LOCALAPPDATA%\FoFreeXit
+untime\<id>\ rồi trỏ engine tới đó (biến môi
     // trường user tự đặt vẫn được ưu tiên). Build dev: None, dò như cũ.
     let runtime_dir = runtime::ensure_extracted();
     if let Some(d) = &runtime_dir {
@@ -1437,6 +1471,11 @@ fn main() {
             });
             // Đăng ký Open-with ở nền — không chặn khởi động.
             std::thread::spawn(register_open_with);
+            // Nạp sẵn PDFium (DLL + FPDF_InitLibrary) song song lúc WebView
+            // đang khởi tạo → lệnh mở tài liệu đầu tiên không phải chờ.
+            std::thread::spawn(|| {
+                let _ = pdfium();
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

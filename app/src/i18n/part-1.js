@@ -26,6 +26,11 @@ I18N.add("vi", {
   "viewer.pwWrong": "Mật khẩu không đúng. Vui lòng thử lại.",
   "viewer.pwErr": "Không mở được tài liệu: {e}",
   "viewer.pwCancelled": "Đã huỷ mở “{name}” (cần mật khẩu).",
+  "viewer.startTitle": "Bắt đầu với FoFreeXit",
+  "viewer.startOpen": "Mở tệp PDF…",
+  "viewer.startDrop": "hoặc kéo-thả tệp PDF vào cửa sổ này",
+  "viewer.startRecent": "Tệp gần đây",
+  "viewer.startStatus": "Chưa mở tài liệu",
 });
 I18N.add("en", {
   "viewer.docInfo": "{n} pages · {name}",
@@ -54,4 +59,9 @@ I18N.add("en", {
   "viewer.pwWrong": "Incorrect password. Please try again.",
   "viewer.pwErr": "Could not open the document: {e}",
   "viewer.pwCancelled": "Cancelled opening “{name}” (password required).",
+  "viewer.startTitle": "Get started with FoFreeXit",
+  "viewer.startOpen": "Open PDF file…",
+  "viewer.startDrop": "or drag and drop a PDF file into this window",
+  "viewer.startRecent": "Recent files",
+  "viewer.startStatus": "No document open",
 });
