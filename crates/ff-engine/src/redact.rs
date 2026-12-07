@@ -458,6 +458,11 @@ fn plan_text_trim(
                 segments.push(KeptSegment { text: std::mem::take(&mut cur), left: cur_left, baseline });
             }
         } else {
+            // Ký tự sinh của PDFium (\r, \n, gạch nối U+0002…) không có glyph:
+            // ghi lại vào text object mới sẽ vẽ ra ô "▯" (.notdef).
+            if cb.ch.chars().all(char::is_control) {
+                continue;
+            }
             if cur.is_empty() {
                 cur_left = cb.left;
             }

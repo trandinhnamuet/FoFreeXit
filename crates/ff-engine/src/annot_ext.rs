@@ -1304,6 +1304,21 @@ pub fn apply_shape_annotations(
 /// kèm đủ thông tin để hiển thị & sửa.
 pub fn list_annotations_detailed(pdfium: &Pdfium, input: &Path) -> Result<Vec<AnnotDetail>, EngineError> {
     let mut doc = load_lo(pdfium, input)?;
+    details_of(&mut doc)
+}
+
+/// Như [list_annotations_detailed] nhưng CHỈ dùng lopdf (không cần PDFium):
+/// app gọi trước, không phải giữ khoá PDFium suốt lúc phân tích tệp lớn (trước
+/// đây chặn mọi lệnh render vài giây khi mở tệp). Lỗi → app thử lại bản có
+/// PDFium (tệp xref lệch mà lopdf không đọc được).
+pub fn list_annotations_detailed_lopdf(input: &Path) -> Result<Vec<AnnotDetail>, EngineError> {
+    let mut doc = LoDoc::load(input).map_err(perr("lopdf load"))?;
+    details_of(&mut doc)
+}
+
+fn details_of(doc_ref: &mut LoDoc) -> Result<Vec<AnnotDetail>, EngineError> {
+    #[allow(unused_mut)]
+    let mut doc = doc_ref;
     let pages = doc.get_pages();
     let mut out = Vec::new();
     for (pno, pid) in pages {

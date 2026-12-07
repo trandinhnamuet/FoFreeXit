@@ -293,3 +293,123 @@ fn signature_checks_detect_rewrite_and_skip_usage_rights() {
     std::fs::write(&ur, &raw).unwrap();
     assert!(ff_engine::verify_signatures(&ur).unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Đợt 3.
+// ---------------------------------------------------------------------------
+
+/// Mọi widget trên các trang đều đi tới được từ /AcroForm /Fields (qpdf --check
+/// báo "widget annotation is not reachable from /AcroForm" nếu không).
+fn all_widgets_reachable(path: &Path) -> (usize, usize) {
+    use lopdf::Object;
+    let doc = lopdf::Document::load(path).unwrap();
+    let mut widgets = std::collections::HashSet::new();
+    for (_, pid) in doc.get_pages() {
+        let page = doc.get_dictionary(pid).unwrap();
+        let arr = match page.get(b"Annots") {
+            Ok(Object::Reference(r)) => doc.get_object(*r).unwrap().as_array().unwrap().clone(),
+            Ok(Object::Array(a)) => a.clone(),
+            _ => vec![],
+        };
+        for a in arr {
+            let id = a.as_reference().unwrap();
+            let d = doc.get_dictionary(id).unwrap();
+            if d.get(b"Subtype").and_then(|o| o.as_name()).map(|n| n == b"Widget").unwrap_or(false) {
+                widgets.insert(id);
+            }
+        }
+    }
+    let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let acro = doc.get_dictionary(root).unwrap().get(b"AcroForm").unwrap().as_reference().unwrap();
+    let mut stack: Vec<lopdf::ObjectId> = doc
+        .get_dictionary(acro)
+        .unwrap()
+        .get(b"Fields")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_reference().unwrap())
+        .collect();
+    let mut reached = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !reached.insert(id) {
+            continue;
+        }
+        if let Ok(Object::Array(kids)) = doc.get_dictionary(id).unwrap().get(b"Kids") {
+            stack.extend(kids.iter().map(|k| k.as_reference().unwrap()));
+        }
+    }
+    (widgets.len(), widgets.iter().filter(|w| reached.contains(w)).count())
+}
+
+#[test]
+fn organize_save_over_open_file_keeps_bookmarks() {
+    let pdf = pdfium();
+    let f = tmp("ff_regress_overwrite.pdf");
+    std::fs::copy(corpus("sample-multipage.pdf"), &f).unwrap();
+    ff_engine::rotate_pages(&pdf, &f, &[0], 90, &f, None).expect("rotate in place");
+    let t = ff_engine::get_outline(&f).unwrap();
+    assert_eq!(t.len(), 3, "lưu đè làm mất bookmark: {t:?}");
+    assert_eq!(ff_engine::page_dims(&pdf, &f, None).unwrap()[0].rotation, 90);
+}
+
+#[test]
+fn merge_same_file_twice_keeps_every_copy() {
+    let pdf = pdfium();
+    // Bookmark: mỗi bản sao giữ cây của nó (3 + 3), trang đích đúng.
+    let m = tmp("ff_regress_merge_aa.pdf");
+    let s = corpus("sample-multipage.pdf");
+    ff_engine::merge_files(&pdf, &[s.clone(), s.clone()], &m).unwrap();
+    let t = ff_engine::get_outline(&m).unwrap();
+    assert_eq!(t.iter().map(|b| b.page_index).collect::<Vec<_>>(), [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)]);
+
+    // Form: widget của bản sao vẫn thuộc /AcroForm (không mồ côi).
+    let form = tmp("ff_regress_merge_form_src.pdf");
+    form_fixture(&form);
+    let mf = tmp("ff_regress_merge_form.pdf");
+    ff_engine::merge_files(&pdf, &[form.clone(), form.clone()], &mf).unwrap();
+    let (n, reached) = all_widgets_reachable(&mf);
+    assert_eq!(n, 6);
+    assert_eq!(reached, 6, "widget mồ côi sau khi trộn cùng tệp 2 lần");
+
+    // Nhân bản 1 trang có form: không nhân đôi bookmark, widget bản sao vẫn thuộc form.
+    use ff_engine::PagePlanEntry;
+    let dup = tmp("ff_regress_dup_page.pdf");
+    let plan = vec![PagePlanEntry::existing(0), PagePlanEntry::existing(0), PagePlanEntry::existing(1)];
+    ff_engine::build_document(&pdf, &form, &plan, &dup, None).unwrap();
+    let (n, reached) = all_widgets_reachable(&dup);
+    assert_eq!((n, reached), (6, 6));
+    assert_eq!(ff_engine::get_outline(&dup).unwrap().len(), 2, "Chapter 1 (trang 0) + Chapter 2 (trang 2)");
+}
+
+#[test]
+fn split_by_page_count_keeps_bookmarks() {
+    let pdf = pdfium();
+    let dir = std::env::temp_dir().join("ff_regress_split_count");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let parts = ff_engine::split_by_page_count(&pdf, &corpus("sample-multipage.pdf"), 2, &dir, "p", None).unwrap();
+    assert_eq!(parts.len(), 2);
+    let t1 = ff_engine::get_outline(&parts[0]).unwrap();
+    let t2 = ff_engine::get_outline(&parts[1]).unwrap();
+    assert_eq!(t1.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["Chapter 1", "Chapter 2"]);
+    assert_eq!(t2.iter().map(|b| (b.title.as_str(), b.page_index)).collect::<Vec<_>>(), [("Chapter 3", Some(0))]);
+}
+
+#[test]
+fn out_of_range_page_has_clear_error() {
+    let pdf = pdfium();
+    let out = tmp("ff_regress_oob.pdf");
+    let plan = vec![ff_engine::PagePlanEntry::existing(7)];
+    let e = ff_engine::build_document(&pdf, &corpus("sample-multipage.pdf"), &plan, &out, None).unwrap_err();
+    assert!(e.to_string().contains("trang 8 không tồn tại"), "{e}");
+}
+
+#[test]
+fn repaired_truncated_file_is_readable_by_lopdf() {
+    let out = tmp("ff_regress_repaired.pdf");
+    ff_engine::repair(&corpus("corrupt-truncated.pdf"), &out).expect("repair");
+    lopdf::Document::load(&out).expect("lopdf đọc được bản sửa (trailer có /Size)");
+    assert_eq!(ff_engine::get_outline(&out).unwrap().len(), 3);
+}

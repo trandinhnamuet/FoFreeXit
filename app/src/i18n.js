@@ -9,8 +9,17 @@
   function fmt(s, vars) {
     return vars ? s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m)) : s;
   }
+  // Lỗi từ backend (tiếng Việt) → dịch theo quy tắc của ngôn ngữ đang dùng
+  // (i18n/part-errors.js). Áp cho tham số {e} của mọi chuỗi thông báo.
+  const errRules = { vi: [], en: [] };
+  function trErr(text) {
+    let out = String(text);
+    for (const [re, rep] of errRules[lang] || []) out = out.replace(re, rep);
+    return out;
+  }
   window.t = function (key, vars) {
     const s = dict[lang][key] ?? dict.vi[key] ?? key;
+    if (vars && vars.e !== undefined && (errRules[lang] || []).length) vars = { ...vars, e: trErr(vars.e) };
     return fmt(s, vars);
   };
   window.applyI18n = function (root) {
@@ -24,6 +33,8 @@
     dict,
     get lang() { return lang; },
     add(l, obj) { Object.assign(dict[l], obj); },
+    addErrorRules(l, rules) { if (errRules[l]) errRules[l].push(...rules); },
+    trErr,
     setLang(l) {
       if (l !== "vi" && l !== "en") return;
       lang = l;

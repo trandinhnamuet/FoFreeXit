@@ -407,7 +407,17 @@ pub async fn pagex_bates_add(
                         .file_stem()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| format!("file{}", k + 1));
-                    Path::new(dir).join(format!("{stem}{name_suffix}.pdf"))
+                    // 2 tệp nguồn trùng tên (ở 2 thư mục khác nhau) → "tên (2)…",
+                    // không để tệp sau ghi đè kết quả của tệp trước.
+                    let mut out = Path::new(dir).join(format!("{stem}{name_suffix}.pdf"));
+                    let mut n = 2;
+                    while pairs.iter().any(|(_, o): &(PathBuf, PathBuf)| {
+                        o.to_string_lossy().eq_ignore_ascii_case(&out.to_string_lossy())
+                    }) {
+                        out = Path::new(dir).join(format!("{stem} ({n}){name_suffix}.pdf"));
+                        n += 1;
+                    }
+                    out
                 }
                 _ => return Err("chưa chọn nơi lưu".into()),
             };

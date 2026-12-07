@@ -374,5 +374,12 @@ pub fn read_form_data(data: &Path) -> Result<Vec<FillValue>, EngineError> {
 /// Nhập dữ liệu form (FDF/XFDF/XML/CSV/TXT) vào PDF, ghi `output`. Trả số field đã điền.
 pub fn import_form_data(input: &Path, data: &Path, output: &Path) -> Result<usize, EngineError> {
     let vals = read_form_data(data)?;
+    // Tệp không phải dữ liệu form (chọn nhầm PDF/ảnh…) → báo lỗi thay vì "thành công, 0 ô".
+    if vals.is_empty() {
+        return Err(EngineError::Pdfium(format!(
+            "không đọc được dữ liệu form nào từ {} — hãy chọn tệp FDF, XFDF, XML, CSV hoặc TXT do Foxit/Acrobat/FoFreeXit xuất",
+            data.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        )));
+    }
     formx::fill_form(input, &vals, output)
 }

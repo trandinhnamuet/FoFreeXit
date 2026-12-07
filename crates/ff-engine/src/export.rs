@@ -55,6 +55,8 @@ pub(crate) fn xml_text(s: &str) -> String {
             '"' => o.push_str("&quot;"),
             '\'' => o.push_str("&apos;"),
             '\t' | '\n' | '\r' => o.push(c),
+            // PDFium đánh dấu gạch nối cuối dòng bằng U+0002 → giữ thành "-".
+            '\u{2}' => o.push('-'),
             c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             c => o.push(c),
         }
@@ -1263,7 +1265,8 @@ pub fn export_text_range(
     for &p in &list {
         let page = doc.pages().get(p).map_err(|e| err(format!("trang {}: {e}", p + 1)))?;
         if let Ok(t) = page.text() {
-            all.push_str(&t.all());
+            // U+0002 = gạch nối cuối dòng (PDFium) → "-" (không để ký tự điều khiển).
+            all.push_str(&t.all().replace('\u{2}', "-"));
         }
         all.push_str("\n\n");
     }

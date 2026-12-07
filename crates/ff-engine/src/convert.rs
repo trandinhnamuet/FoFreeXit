@@ -46,7 +46,8 @@ pub fn export_text(
         let t = crate::text::extract_text(pdfium, input, d.index, password)?;
         // PDFium ngắt dòng bằng "\r\n" còn ngăn trang dùng "\n" → chuẩn hoá về
         // "\n" trước, rồi ghi ra MỘT kiểu duy nhất (CRLF — Notepad đọc đúng).
-        all.push_str(&t.replace("\r\n", "\n").replace('\r', "\n"));
+        // U+0002 = gạch nối cuối dòng (PDFium) → "-" (không để ký tự điều khiển).
+        all.push_str(&t.replace("\r\n", "\n").replace('\r', "\n").replace('\u{2}', "-"));
         all.push_str("\n\n");
     }
     std::fs::write(output, all.replace('\n', "\r\n"))?;
@@ -440,7 +441,7 @@ mod xml_tests {
     #[test]
     fn xml_escape_drops_illegal_control_chars() {
         // \x02 = gạch nối mềm PDFium trả về; Word từ chối document.xml chứa nó.
-        assert_eq!(super::xml_escape("a\u{2}b<c&d"), "ab&lt;c&amp;d");
+        assert_eq!(super::xml_escape("a\u{2}b<c&d\u{1}"), "a-b&lt;c&amp;d");
         assert_eq!(super::xml_escape("dòng 1\tTab\n"), "dòng 1\tTab\n");
     }
 }

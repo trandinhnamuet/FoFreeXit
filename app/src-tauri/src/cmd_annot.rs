@@ -281,10 +281,16 @@ fn map_update(u: UpdateDto) -> AnnotUpdate {
 /// Danh sách chú thích có sẵn trong file (kèm chi tiết để hiển thị/sửa).
 #[tauri::command(async)]
 pub fn annot_list_detailed(path: String) -> Result<Vec<AnnotDetailDto>, String> {
-    let pdfium = crate::pdfium()?;
-    ff_engine::list_annotations_detailed(&pdfium, Path::new(&path))
-        .map(|v| v.into_iter().map(Into::into).collect())
-        .map_err(|e| e.to_string())
+    // Đọc bằng lopdf KHÔNG giữ khoá PDFium (tệp lớn mất vài giây → chặn render
+    // trang khi vừa mở); chỉ khi lopdf không đọc được mới cần PDFium chuẩn hoá.
+    let list = match ff_engine::list_annotations_detailed_lopdf(Path::new(&path)) {
+        Ok(v) => v,
+        Err(_) => {
+            let pdfium = crate::pdfium()?;
+            ff_engine::list_annotations_detailed(&pdfium, Path::new(&path)).map_err(|e| e.to_string())?
+        }
+    };
+    Ok(list.into_iter().map(Into::into).collect())
 }
 
 /// Lưu mọi thay đổi chú thích của phiên sang `output` trong 1 lần.

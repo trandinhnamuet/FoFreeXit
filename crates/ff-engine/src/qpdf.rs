@@ -77,11 +77,17 @@ fn run_qpdf(args: &[&str]) -> Result<(), EngineError> {
     // 0 = OK, 3 = OK nhưng có cảnh báo (vd đã tự sửa xref hỏng). Khác đi = lỗi thật.
     match output.status.code() {
         Some(0) | Some(3) => Ok(()),
-        _ => Err(EngineError::Pdfium(format!(
-            "qpdf lỗi (exit {:?}): {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        ))),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Sai mật khẩu → câu rõ ràng (giữ "invalid password" để UI nhận diện).
+            if stderr.contains("invalid password") {
+                return Err(EngineError::Pdfium("sai mật khẩu (invalid password)".into()));
+            }
+            // Dòng lỗi cuối của qpdf, bỏ tiền tố "qpdf: <đường dẫn>: " và mã thoát.
+            let last = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            let last = last.strip_prefix("qpdf: ").unwrap_or(last);
+            Err(EngineError::Pdfium(format!("qpdf lỗi: {last}")))
+        }
     }
 }
 

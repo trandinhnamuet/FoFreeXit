@@ -309,8 +309,9 @@ fn refine_by_measured_size(
         if let Some(&n) = cache.get(&(a, b)) {
             return Ok(n);
         }
-        let pages: Vec<u16> = (a..=b).collect();
-        crate::organize::extract_pages(pdfium, input, &pages, &tmp, password)?;
+        // Đo bằng bản dựng KHÔNG ghép bookmark/form (nhanh; chênh lệch nhỏ).
+        let plan: Vec<crate::organize::PagePlanEntry> = (a..=b).map(crate::organize::PagePlanEntry::existing).collect();
+        crate::organize::build_document_ex(pdfium, input, &plan, &tmp, password, false)?;
         let n = std::fs::metadata(&tmp)?.len();
         cache.insert((a, b), n);
         Ok(n)

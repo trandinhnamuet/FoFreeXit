@@ -613,7 +613,11 @@ pub fn auto_bookmarks_from_headings(
     }
     // Khối nhiều dòng / quá dài = đoạn văn in cỡ lớn (vd ghi chú bản quyền đầu bài
     // báo), không phải tiêu đề. Chữ lặp lại ≥3 lần = nhãn trong hình/đầu trang.
-    heads.retain(|(_, l)| l.merged <= 3 && l.text.chars().count() <= 200);
+    // Câu văn hoàn chỉnh (kết thúc bằng dấu chấm, > 8 từ) không phải tiêu đề.
+    heads.retain(|(_, l)| {
+        let sentence = l.text.trim_end().ends_with('.') && l.text.split_whitespace().count() > 8;
+        l.merged <= 3 && l.text.chars().count() <= 200 && !sentence
+    });
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (_, l) in &heads {
         *seen.entry(l.text.to_lowercase()).or_default() += 1;

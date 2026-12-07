@@ -950,6 +950,14 @@ pub fn normalize_web_source(source: &str) -> Result<String, EngineError> {
         let sep = if enc.starts_with('/') { "file://" } else { "file:///" };
         return Ok(format!("{sep}{enc}"));
     }
+    // Đường dẫn cục bộ ("C:\…", "C:/…", "\\máy\…") mà tệp không có → báo rõ,
+    // KHÔNG đoán thành "https://C:/…" rồi đưa log trình duyệt cho người dùng.
+    let b = s.as_bytes();
+    let looks_local = (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with("\\\\");
+    if looks_local {
+        return Err(err(format!("không tìm thấy tệp: {s}")));
+    }
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file:///") {
         return Ok(s.to_string());
@@ -1028,8 +1036,16 @@ pub fn html_to_pdf(source: &str, output: &Path, wait_ms: u32) -> Result<(), Engi
             use std::io::Read;
             let _ = e.read_to_string(&mut detail);
         }
-        let detail: String = detail.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
-        return Err(err(format!("trình duyệt không tạo được PDF từ {url}. {detail}")));
+        // Bỏ dòng log nội bộ của Chromium ("[1207/…:ERROR:…]") — vô nghĩa với
+        // người dùng; giữ tối đa 1 dòng thông điệp thật nếu có.
+        let detail: String = detail
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('['))
+            .unwrap_or("")
+            .to_string();
+        return Err(err(format!("trình duyệt không tạo được PDF từ {url} (trang không tải được hoặc không tồn tại). {detail}")));
     }
     std::fs::write(output, produced)?;
     Ok(())
