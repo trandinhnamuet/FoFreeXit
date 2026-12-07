@@ -1426,8 +1426,7 @@ fn pick_image(app: tauri::AppHandle) -> Option<String> {
 
 fn main() {
     // Bản 1 file: pdfium.dll/qpdf/fonts nhúng trong exe → giải nén ra
-    // %LOCALAPPDATA%\FoFreeXit
-untime\<id>\ rồi trỏ engine tới đó (biến môi
+    // %LOCALAPPDATA%\FoFreeXit\runtime\<id>\ rồi trỏ engine tới đó (biến môi
     // trường user tự đặt vẫn được ưu tiên). Build dev: None, dò như cũ.
     let runtime_dir = runtime::ensure_extracted();
     if let Some(d) = &runtime_dir {
