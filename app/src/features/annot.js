@@ -1295,18 +1295,21 @@
     X.lastInk = null;
     const seq = ++X.loadSeq;
     const path = state.path;
-    invoke("annot_list_detailed", { path })
-      .then((list) => {
-        if (seq !== X.loadSeq || state.path !== path) return;
-        state.annotExisting = list.map(recFromDetail);
-        for (const r of state.annotExisting) X.orig.set(r.xid, clone(r));
-        redrawAllAnnotPages();
-        updateAnnotCount();
-        buildComments();
-      })
-      .catch((e) => {
-        if (seq === X.loadSeq && state.path === path) $("status").textContent = t("annx.listErr", { e });
-      });
+    setTimeout(() => {
+      if (seq !== X.loadSeq || state.path !== path) return;
+      invoke("annot_list_detailed", { path })
+        .then((list) => {
+          if (seq !== X.loadSeq || state.path !== path) return;
+          state.annotExisting = list.map(recFromDetail);
+          for (const r of state.annotExisting) X.orig.set(r.xid, clone(r));
+          redrawAllAnnotPages();
+          updateAnnotCount();
+          buildComments();
+        })
+        .catch((e) => {
+          if (seq === X.loadSeq && state.path === path) $("status").textContent = t("annx.listErr", { e });
+        });
+    }, 100);
   }
 
   function markupDto(s) {

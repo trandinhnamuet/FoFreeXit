@@ -234,8 +234,11 @@ function askPasswordAndDecrypt(path) {
   });
 }
 
-// Trả về "ok" | "cancelled" (huỷ nhập mật khẩu) | "missing" (không tìm thấy tệp) | "error".
+let documentLoadSeq = 0;
+// Trả về "ok" | "cancelled" (huỷ nhập mật khẩu / yêu cầu mở file đã cũ)
+// | "missing" (không tìm thấy tệp) | "error".
 async function loadDocument(path) {
+  const seq = ++documentLoadSeq;
   // Mở tệp TRƯỚC, chỉ khi thành công mới xoá trạng thái tài liệu cũ — mở lỗi
   // (tệp gần đây đã bị xoá…) không được làm mất chú thích chưa lưu.
   const prevPath = state.path;
@@ -246,11 +249,16 @@ async function loadDocument(path) {
     try {
       meta = await invoke("open_document", { path });
     } catch (e) {
+      if (seq !== documentLoadSeq) return "cancelled";
       if (isNotFoundError(e)) throw e;
       if (isPasswordError(e)) {
         // Tệp có mật khẩu → hỏi mật khẩu, mở bản đã giải mã (file tạm) nhưng
         // vẫn hiển thị/ghi "gần đây" theo đường dẫn GỐC.
         const usable = await askPasswordAndDecrypt(path);
+        if (seq !== documentLoadSeq) {
+          if (usable) invoke("edit_cleanup", { paths: [usable] }).catch(() => {});
+          return "cancelled";
+        }
         if (!usable) {
           $("status").textContent = t("viewer.pwCancelled", { name: shortName(path) });
           return "cancelled"; // Huỷ → giữ nguyên tài liệu đang mở
@@ -260,10 +268,18 @@ async function loadDocument(path) {
       } else {
         // File hỏng (xref/trailer sai) — tự sửa qua QPDF rồi mở lại (Phase 3).
         const usable = await invoke("ensure_openable", { path, password: null });
+        if (seq !== documentLoadSeq) {
+          if (usable !== path) invoke("edit_cleanup", { paths: [usable] }).catch(() => {});
+          return "cancelled";
+        }
         if (usable === path) throw e;
         openedPath = usable;
         meta = await invoke("open_document", { path: usable });
       }
+    }
+    if (seq !== documentLoadSeq) {
+      if (openedPath !== path) invoke("edit_cleanup", { paths: [openedPath] }).catch(() => {});
+      return "cancelled";
     }
     // Tệp có mật khẩu/hỏng được mở qua bản tạm (giải mã/sửa): giữ đường dẫn
     // GỐC cho tên mặc định khi Tách/Bates/Lưu… và dọn bản tạm của tài liệu
@@ -327,6 +343,7 @@ async function loadDocument(path) {
     if (state.formMode) refreshFormCount();
     return "ok";
   } catch (e) {
+    if (seq !== documentLoadSeq) return "cancelled";
     if (!loaded) state.path = prevPath;
     $("status").textContent = !loaded && isNotFoundError(e)
       ? t("viewer.errNotFound", { name: shortName(path) })
@@ -569,6 +586,8 @@ async function renderSlot(idx) {
 async function buildTextLayer(idx) {
   const slot = state.slots[idx];
   if (!slot) return;
+  const path = state.path;
+  const loadSeq = documentLoadSeq;
   let layer = slot.querySelector(".textlayer");
   if (!layer) {
     layer = document.createElement("div");
@@ -578,7 +597,8 @@ async function buildTextLayer(idx) {
   let boxes = state.textLayers[idx];
   if (!boxes) {
     try {
-      boxes = await invoke("page_text_layer", { path: state.path, page: idx });
+      boxes = await invoke("page_text_layer", { path, page: idx });
+      if (loadSeq !== documentLoadSeq || state.path !== path || state.slots[idx] !== slot) return;
       state.textLayers[idx] = boxes;
     } catch {
       return;
@@ -1080,7 +1100,11 @@ function fitPage() {
 // ---------- Tìm kiếm ----------
 
 let searchTimer;
+let searchSeq = 0;
 async function runSearch() {
+  const seq = ++searchSeq;
+  const path = state.path;
+  const loadSeq = documentLoadSeq;
   const q = $("searchBox").value.trim();
   clearAllHighlights();
   state.hits = [];
@@ -1088,15 +1112,17 @@ async function runSearch() {
   if (!q) { $("searchCount").textContent = "—"; return; }
   try {
     const hits = await invoke("search_document", {
-      path: state.path,
+      path,
       query: q,
       caseSensitive: $("searchCase").checked,
     });
+    if (seq !== searchSeq || loadSeq !== documentLoadSeq || state.path !== path) return;
     state.hits = hits;
     $("searchCount").textContent = hits.length ? `0/${hits.length}` : "0";
     if (hits.length) gotoHit(0);
     drawHighlightsForVisible();
   } catch (e) {
+    if (seq !== searchSeq || loadSeq !== documentLoadSeq || state.path !== path) return;
     $("searchCount").textContent = t("viewer.searchErrShort");
     $("status").textContent = t("viewer.errSearch", { e });
   }
@@ -4139,14 +4165,18 @@ function toggleFormMode() {
 }
 
 async function refreshFormCount() {
+  const path = state.path;
+  const loadSeq = documentLoadSeq;
   try {
-    const fields = await invoke("form_list", { path: state.path });
+    const fields = await invoke("form_list", { path });
+    if (loadSeq !== documentLoadSeq || state.path !== path) return;
     state.formFields = fields;
     $("fmCount").textContent = fields.length;
     $("formHint").textContent = fields.length
       ? t("form.countHint", { n: fields.length })
       : t("form.noFieldsHint");
   } catch (e) {
+    if (loadSeq !== documentLoadSeq || state.path !== path) return;
     actionMsg("formHint", t("form.errRead", { e }));
   }
 }

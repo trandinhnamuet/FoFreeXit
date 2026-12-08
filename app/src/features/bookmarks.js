@@ -149,32 +149,37 @@
       renderTree();
       redrawAllLinks();
     };
-    invoke("bm_get_tree", { path })
-      .then((tree) => {
-        if (bm.docTok !== tok) return;
-        bm.gen++; // cây thật đã về: snapshot chụp lúc cây còn rỗng không áp lại được
-        bm.tree = withIds(tree);
-        bm.savedKey = treeKey();
-        bm.loaded = true;
-        renderTree();
-      })
-      .catch((e) => {
-        if (bm.docTok !== tok) return;
-        bm.loaded = true;
-        bm.savedKey = treeKey();
-        renderTree();
-        $("status").textContent = t("bm.loadErr", { e });
-      })
-      .finally(() => { if (bm.docTok === tok) { treeDone = true; applyCarry(); } });
-    invoke("link_list", { path })
-      .then((links) => {
-        if (bm.docTok !== tok) return;
-        bm.links = links;
-        bm.linkPath = path;
-        redrawAllLinks();
-      })
-      .catch(() => { if (bm.docTok === tok) { bm.links = []; bm.linkPath = path; } })
-      .finally(() => { if (bm.docTok === tok) { linksDone = true; applyCarry(); } });
+    // Đổi file liên tiếp: chờ một nhịp ngắn để tránh phân tích sidebar của
+    // tài liệu đã rời đi. Kết quả về muộn vẫn được chặn bằng docTok.
+    setTimeout(() => {
+      if (bm.docTok !== tok || state.path !== path) return;
+      invoke("bm_get_tree", { path })
+        .then((tree) => {
+          if (bm.docTok !== tok) return;
+          bm.gen++; // cây thật đã về: snapshot chụp lúc cây còn rỗng không áp lại được
+          bm.tree = withIds(tree);
+          bm.savedKey = treeKey();
+          bm.loaded = true;
+          renderTree();
+        })
+        .catch((e) => {
+          if (bm.docTok !== tok) return;
+          bm.loaded = true;
+          bm.savedKey = treeKey();
+          renderTree();
+          $("status").textContent = t("bm.loadErr", { e });
+        })
+        .finally(() => { if (bm.docTok === tok) { treeDone = true; applyCarry(); } });
+      invoke("link_list", { path })
+        .then((links) => {
+          if (bm.docTok !== tok) return;
+          bm.links = links;
+          bm.linkPath = path;
+          redrawAllLinks();
+        })
+        .catch(() => { if (bm.docTok === tok) { bm.links = []; bm.linkPath = path; } })
+        .finally(() => { if (bm.docTok === tok) { linksDone = true; applyCarry(); } });
+    }, 100);
   }
 
   // Chụp thay đổi đang chờ ngay trước khi lưu chú thích / áp dụng bôi đen
