@@ -770,7 +770,13 @@
 
   // ---------------------------------------------------------------- đánh dấu redact theo chuỗi
   async function charBoxes(page) {
-    if (!state.textLayers[page]) state.textLayers[page] = await invoke("page_text_layer", { path: state.path, page });
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    if (!state.textLayers[page]) {
+      const boxes = await invoke("page_text_layer", { path, page });
+      if (state.path !== path || documentLoadSeq !== loadSeq) return [];
+      state.textLayers[page] = boxes;
+    }
     return state.textLayers[page];
   }
   /// Khung (theo từng dòng) của một kết quả search_document.
@@ -795,17 +801,24 @@
   }
   const sameRect = (a, b) => Math.abs(a.left - b.left) < 1 && Math.abs(a.right - b.right) < 1 && Math.abs(a.top - b.top) < 1 && Math.abs(a.bottom - b.bottom) < 1;
   async function markTextsForRedaction(texts) {
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     const perText = {};
     const touched = new Set();
     let added = 0;
     for (const raw of texts) {
       const q = String(raw || "").trim();
       if (q.length < 2 || q in perText) continue;
-      let hits = await invoke("search_document", { path: state.path, query: q, caseSensitive: true });
-      if (!hits.length) hits = await invoke("search_document", { path: state.path, query: q, caseSensitive: false });
+      if (!current()) return { added: 0, perText: {} };
+      let hits = await invoke("search_document", { path, query: q, caseSensitive: true });
+      if (!current()) return { added: 0, perText: {} };
+      if (!hits.length) hits = await invoke("search_document", { path, query: q, caseSensitive: false });
+      if (!current()) return { added: 0, perText: {} };
       perText[q] = hits.length;
       for (const h of hits) {
         for (const rect of await hitRects(h)) {
+          if (!current()) return { added: 0, perText: {} };
           if (state.redactMarks.some((m) => m.page === h.pageIndex && sameRect(m.rect, rect))) continue;
           state.redactMarks.push({ page: h.pageIndex, rect });
           touched.add(h.pageIndex);
@@ -1024,13 +1037,17 @@
     const b = addAssistantBubble();
     setBusy(true);
     const requestId = newId();
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
     AI.currentId = requestId;
     pending.set(requestId, { onStatus: (p) => b.status(statusLabel(p)), resolve() {}, reject() {} });
     try {
-      const items = await invoke("ai_find_pii", { requestId, path: state.path, categories });
+      const items = await invoke("ai_find_pii", { requestId, path, categories });
+      if (state.path !== path || documentLoadSeq !== loadSeq) { b.error(t("ai.stopped")); return; }
       if (!items.length) { b.done(); b.setText(t("ai.redact.none")); return; }
       b.status(t("ai.redact.locating"));
       const r = await markTextsForRedaction(items.map((i) => i.text));
+      if (state.path !== path || documentLoadSeq !== loadSeq) { b.error(t("ai.stopped")); return; }
       b.done();
       const rows = items.map((i) => `<tr><td>${esc(t("ai.pii." + i.category))}</td><td>${esc(i.text)}</td><td>${r.perText[i.text] || 0}</td></tr>`).join("");
       b.setText(t("ai.redact.result", { n: items.length, marks: r.added }));
