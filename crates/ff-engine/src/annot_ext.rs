@@ -1898,7 +1898,8 @@ pub fn render_page_hiding(
     }
     let config = PdfRenderConfig::new()
         .set_target_width(target_width as i32)
-        .set_maximum_height((target_width as i32) * 4);
+        // Không để (w as i32) * 4 tràn i32 (xem render.rs).
+        .set_maximum_height(target_width.saturating_mul(4).min(i32::MAX as u32) as i32);
     let bitmap = page
         .render_with_config(&config)
         .map_err(|e| EngineError::Pdfium(format!("render trang {page_index} thất bại: {e}")))?;

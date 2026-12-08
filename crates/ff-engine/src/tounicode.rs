@@ -30,6 +30,125 @@ pub(crate) struct FontMapping {
     pub descent: f32,
 }
 
+/// Trang có CHỮ vẽ bằng font Type3 không (glyph = content stream con)?
+///
+/// PDFium dựng lại content stream của trang mỗi khi một object có sẵn bị
+/// sửa/xoá/di chuyển, nhưng bộ sinh của nó KHÔNG ghi lại được lệnh vẽ chữ
+/// Type3: nó bỏ dở sau `BT … Tm`, mất cả `Tf` lẫn `Tj`. Hậu quả: chỉ cần sửa
+/// MỘT chữ là TOÀN BỘ chữ Type3 của trang biến mất mà hàm lưu vẫn báo thành
+/// công. Chrome/Edge "In ra PDF" xuất chữ CJK bằng Type3 (và nhiều bản LaTeX
+/// cũ dùng font bitmap Type3) nên trường hợp này rất phổ biến ngoài đời.
+///
+/// Chỉ nhận là "có dùng" khi content stream của trang thật sự chọn font đó
+/// bằng `Tf` — dict /Resources hay liệt kê cả font không dùng tới.
+pub(crate) fn page_uses_type3_font(input: &Path, page_index: u16) -> bool {
+    let Ok(doc) = LoDoc::load(input) else { return false };
+    let pages = doc.get_pages();
+    let Some(&page_id) = pages.get(&(u32::from(page_index) + 1)) else { return false };
+    page_t3_used(&doc, page_id)
+}
+
+fn page_t3_used(doc: &LoDoc, page_id: lopdf::ObjectId) -> bool {
+    let Ok(fonts) = doc.get_page_fonts(page_id) else { return false };
+    let t3: Vec<Vec<u8>> = fonts
+        .iter()
+        .filter(|(_, fd)| {
+            fd.get(b"Subtype")
+                .ok()
+                .and_then(|o| deref(doc, o).as_name().ok())
+                .map(|n| n == b"Type3")
+                .unwrap_or(false)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    if t3.is_empty() {
+        return false;
+    }
+    // Không giải mã được content → thận trọng coi như CÓ dùng (chặn còn hơn
+    // ghi ra file mất chữ).
+    let Ok(content) = doc.get_and_decode_page_content(page_id) else { return true };
+    uses_any(&content, &t3)
+}
+
+/// Content stream có `Tf` chọn một trong các tên font `names` không?
+fn uses_any(content: &lopdf::content::Content, names: &[Vec<u8>]) -> bool {
+    content.operations.iter().any(|op| {
+        op.operator == "Tf"
+            && op
+                .operands
+                .first()
+                .and_then(|o| o.as_name().ok())
+                .map(|n| names.iter().any(|t| t.as_slice() == n))
+                .unwrap_or(false)
+    })
+}
+
+/// Như `page_uses_type3_font` nhưng tính cả chữ Type3 nằm TRONG Form XObject
+/// của trang: `edit::flatten_form_xobjects` kéo các object đó lên cấp trang
+/// rồi dựng lại content stream — lúc ấy chữ Type3 trong form cũng mất.
+pub(crate) fn page_or_form_uses_type3_font(input: &Path, page_index: u16) -> bool {
+    // Mở file MỘT lần: hàm này nằm trên đường đi của mọi lần sửa trang, đọc
+    // lại tài liệu vài MB hai lần là phí thấy rõ.
+    let Ok(doc) = LoDoc::load(input) else { return false };
+    let pages = doc.get_pages();
+    let Some(&page_id) = pages.get(&(u32::from(page_index) + 1)) else { return false };
+    if page_t3_used(&doc, page_id) {
+        return true;
+    }
+    let Ok(page) = doc.get_dictionary(page_id) else { return false };
+    let Ok(res) = page.get(b"Resources").map(|o| deref(&doc, o)) else { return false };
+    let Ok(res) = res.as_dict() else { return false };
+    form_has_type3(&doc, res, 0)
+}
+
+fn form_has_type3(doc: &LoDoc, res: &Dictionary, depth: usize) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    let Ok(xobjs) = res.get(b"XObject").map(|o| deref(doc, o)) else { return false };
+    let Ok(xobjs) = xobjs.as_dict() else { return false };
+    for (_, xref) in xobjs.iter() {
+        let Object::Stream(s) = deref(doc, xref) else { continue };
+        if s.dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) != Some(b"Form") {
+            continue;
+        }
+        let Ok(fres) = s.dict.get(b"Resources").map(|o| deref(doc, o)) else { continue };
+        let Ok(fres) = fres.as_dict() else { continue };
+        let t3: Vec<Vec<u8>> = fres
+            .get(b"Font")
+            .ok()
+            .map(|o| deref(doc, o))
+            .and_then(|o| o.as_dict().ok().cloned())
+            .map(|fonts| {
+                fonts
+                    .iter()
+                    .filter(|(_, fref)| {
+                        deref(doc, fref)
+                            .as_dict()
+                            .ok()
+                            .and_then(|fd| fd.get(b"Subtype").ok())
+                            .and_then(|o| deref(doc, o).as_name().ok())
+                            .map(|n| n == b"Type3")
+                            .unwrap_or(false)
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !t3.is_empty() {
+            match s.decompressed_content().ok().and_then(|b| lopdf::content::Content::decode(&b).ok()) {
+                Some(c) if !uses_any(&c, &t3) => {}
+                // Không đọc được stream form → coi như có dùng (an toàn).
+                _ => return true,
+            }
+        }
+        if form_has_type3(doc, fres, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Mapping của font có BaseFont khớp `font_name` (so phần sau prefix subset
 /// "ABCDEF+") trên trang `page_index`; tìm cả trong resources của Form
 /// XObject (sâu tối đa 3). Không thấy/không parse được → None (fontfix rơi về

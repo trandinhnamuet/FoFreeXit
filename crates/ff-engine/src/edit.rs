@@ -437,6 +437,13 @@ pub fn flatten_form_xobjects(
     output: &Path,
     password: Option<&str>,
 ) -> Result<usize, EngineError> {
+    // Mở gói form kết thúc bằng `regenerate_content()` — trên trang vẽ chữ
+    // bằng font Type3, PDFium dựng lại content stream làm MẤT SẠCH chữ đó
+    // (xem `apply_edits`). Đây là bước chuẩn bị trước khi sửa nên không báo
+    // lỗi: chỉ bỏ qua (trả 0, không ghi `output`) để file gốc còn nguyên.
+    if crate::tounicode::page_or_form_uses_type3_font(input, page_index) {
+        return Ok(0);
+    }
     let mut document = pdfium
         .load_pdf_from_file(input, password)
         .map_err(|e| EngineError::Pdfium(e.to_string()))?;
@@ -892,10 +899,16 @@ fn resolve_substitute_font(
             }
         }
     }
-    let bytes = find_font_bytes(bold, italic).ok_or_else(|| {
+    // Font mặc định (Noto/Arial) KHÔNG có glyph CJK — dùng nó cho chữ Nhật/
+    // Trung/Hàn thì PDFium ghi ra .notdef và chữ biến mất. `..._covering` thử
+    // tiếp font phủ rộng của hệ điều hành trước khi chịu thua.
+    let bytes = crate::annot::find_font_bytes_covering(text, bold, italic).ok_or_else(|| {
         EngineError::Pdfium("không tìm được font hệ thống để sửa/thêm chữ".into())
     })?;
-    Ok(((String::new(), bold, italic), bytes))
+    // Key kèm kích thước font để 2 đoạn chữ khác hệ chữ viết (Latin vs CJK)
+    // trong cùng một lô sửa không dùng chung nhầm một font đã nạp.
+    let key = format!("\u{1}{}", bytes.len());
+    Ok(((key, bold, italic), bytes))
 }
 
 /// File tạm tự xoá khi ra khỏi phạm vi (kể cả đường lỗi `?`).
@@ -925,6 +938,25 @@ pub fn apply_edits(
     output: &Path,
     password: Option<&str>,
 ) -> Result<(), EngineError> {
+    // ---- CHẶN SỚM: trang vẽ chữ bằng font Type3 ----
+    // PDFium dựng lại content stream khi một object CÓ SẴN bị đụng tới, mà bộ
+    // sinh của nó không ghi lại được lệnh vẽ chữ Type3 → toàn bộ chữ Type3
+    // của trang biến mất nhưng hàm vẫn báo lưu thành công (gặp ở mọi file CJK
+    // do Chrome/Edge "In ra PDF" sinh ra, và ở LaTeX font bitmap). Thà báo lỗi
+    // rõ ràng còn hơn ghi đè bằng file đã mất chữ. Op CHỈ THÊM object mới ghi
+    // ra content stream riêng nên vẫn an toàn.
+    let touches_existing = ops.iter().any(|o| {
+        !matches!(o, EditOp::AddText { .. } | EditOp::AddImage { .. } | EditOp::AddShape(_))
+    });
+    if touches_existing && crate::tounicode::page_or_form_uses_type3_font(input, page_index) {
+        return Err(EngineError::Pdfium(
+            "trang này vẽ chữ bằng font Type3 (thường gặp ở PDF in từ Chrome/Edge có chữ Trung–Nhật–Hàn): \
+             sửa nội dung sẵn có sẽ làm mất toàn bộ chữ đó, nên đã dừng để giữ nguyên file. \
+             Bạn vẫn có thể THÊM chữ/ảnh/hình mới vào trang."
+                .into(),
+        ));
+    }
+
     // Sắp lớp (Arrange) trên trang NHIỀU content stream: PDFium ghi lại object
     // theo thứ tự danh sách nhưng TRONG từng stream → gộp về 1 stream trước
     // (file tạm, ngữ nghĩa y hệt), nếu không object ở stream sau luôn nằm trên.

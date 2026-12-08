@@ -341,6 +341,68 @@ pub(crate) fn pdf_text_string(s: &str) -> LoObj {
 
 // ---- Unicode font (Type0/CIDFontType2) cho tiếng Việt ----
 
+/// Font ghi được MỌI ký tự của `sample` (hình mờ / đầu-chân trang / thêm-sửa
+/// chữ). Bộ Noto đóng gói và Arial/Segoe của Windows KHÔNG có chữ Hán, Kana,
+/// Hangul: dùng chúng cho chữ CJK thì mọi glyph ra .notdef — chữ biến mất
+/// hoàn toàn mà không có lỗi nào. Vì vậy, nếu font mặc định thiếu glyph, thử
+/// tiếp các font CJK/phổ-rộng của hệ điều hành và lấy font đầu tiên phủ đủ.
+/// TTC (msgothic.ttc…) được tách lấy face phủ đủ để nhúng đúng chuẩn PDF.
+pub(crate) fn find_font_bytes_covering(sample: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
+    let base = find_font_bytes(bold, italic);
+    if let Some(b) = &base {
+        if !crate::fontmatch::lacks_glyphs(b, sample) {
+            return base;
+        }
+    }
+    #[cfg(windows)]
+    const WIDE: &[&str] = &[
+        // Nhẹ & phủ rộng (Latin mở rộng, Hy Lạp, Kirin, Do Thái, Ả Rập) —
+        // thử trước để khỏi đọc hàng chục MB font CJK cho chữ không phải CJK.
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        // Nhật
+        r"C:\Windows\Fonts\msgothic.ttc",
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        r"C:\Windows\Fonts\meiryo.ttc",
+        // Trung giản thể / phồn thể
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simsun.ttc",
+        r"C:\Windows\Fonts\msjh.ttc",
+        r"C:\Windows\Fonts\mingliub.ttc",
+        // Hàn
+        r"C:\Windows\Fonts\malgun.ttf",
+        r"C:\Windows\Fonts\gulim.ttc",
+        r"C:\Windows\Fonts\batang.ttc",
+        // Ấn Độ / Phi / ký hiệu
+        r"C:\Windows\Fonts\Nirmala.ttc",
+        r"C:\Windows\Fonts\ebrima.ttf",
+        r"C:\Windows\Fonts\seguisym.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    const WIDE: &[&str] = &[
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    ];
+    #[cfg(not(any(windows, target_os = "macos")))]
+    const WIDE: &[&str] = &[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/unifont/unifont.ttf",
+    ];
+    for path in WIDE {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let Some(face) = crate::fontmatch::covering_face(&bytes, sample) else { continue };
+        return Some(crate::fontmatch::ttc_face_to_sfnt(&bytes, face).unwrap_or(bytes));
+    }
+    base
+}
+
 /// Tìm file TTF có Unicode trên hệ thống theo đậm/nghiêng (Windows/Linux/Mac).
 /// Thử đúng file biến thể (vd `arialbd.ttf`) trước, rồi mới hạ cấp dần về regular
 /// của family khác — để FreeText giữ đúng đậm/nghiêng như Foxit.

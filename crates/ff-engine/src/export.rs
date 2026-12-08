@@ -191,6 +191,24 @@ fn page_glyphs(page: &PdfPage) -> Vec<Glyph> {
     out
 }
 
+/// Ký tự thuộc hệ chữ viết KHÔNG tách từ bằng dấu cách (Hán, Kana, Hangul,
+/// ký tự toàn phần) — dùng để khỏi chèn dấu cách thừa giữa các chữ.
+fn is_cjk(c: Option<char>) -> bool {
+    matches!(
+        c.map(u32::from).unwrap_or(0),
+        0x2E80..=0x303E      // bộ thủ + dấu câu CJK
+            | 0x3041..=0x33FF // Kana, Hangul Jamo mở rộng, ký hiệu ghép
+            | 0x3400..=0x4DBF // Hán mở rộng A
+            | 0x4E00..=0x9FFF // Hán cơ bản
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7FF // Hangul
+            | 0xF900..=0xFAFF // Hán tương thích
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60 // dạng toàn phần
+            | 0x20000..=0x3FFFF // Hán mở rộng B…
+    )
+}
+
 /// Gom ký tự thành dòng/segment. `split_gap_em`: khoảng hở (theo cỡ chữ) để
 /// tách segment mới (≈ ranh giới cột/ô bảng).
 fn build_lines(mut glyphs: Vec<Glyph>, split_gap_em: f32) -> Vec<Line> {
@@ -241,7 +259,14 @@ fn build_lines(mut glyphs: Vec<Glyph>, split_gap_em: f32) -> Vec<Line> {
                 });
             }
             let seg = segments.last_mut().expect("có segment");
-            let space = !new_seg && gap > em * 0.15;
+            // Chữ Hán–Kana–Hangul KHÔNG có dấu cách giữa từ, nhưng hộp glyph
+            // của chúng hẹp hơn ô chữ (căn đều, dấu câu nửa ô) nên khoảng hở
+            // hình học giữa 2 chữ liền nhau lên tới ~0,35 em: ngưỡng 0,15 em
+            // của chữ Latin sẽ chèn dấu cách VÀO GIỮA TỪ khi xuất HTML/XLSX/
+            // RTF. Với cặp CJK chỉ coi là dấu cách khi hở ≥ 0,45 em (dấu cách
+            // toàn phần U+3000 rộng 1 em nên vẫn nhận ra).
+            let cjk_pair = prev.as_ref().map_or(false, |p| is_cjk(p.ch.chars().last())) && is_cjk(g.ch.chars().next());
+            let space = !new_seg && gap > em * if cjk_pair { 0.45 } else { 0.15 };
             seg.left = seg.left.min(g.left);
             seg.right = seg.right.max(g.right);
             seg.bottom = seg.bottom.min(g.bottom);
@@ -288,6 +313,68 @@ fn build_lines(mut glyphs: Vec<Glyph>, split_gap_em: f32) -> Vec<Line> {
 /// Dòng chữ của 1 trang (dùng cho bộ xuất và test).
 pub(crate) fn page_lines_rich(page: &PdfPage, split_gap_em: f32) -> Vec<Line> {
     build_lines(page_glyphs(page), split_gap_em)
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    /// Chuỗi glyph trên 1 dòng: mỗi ký tự rộng `w`, cách ký tự trước `gap`.
+    fn row(text: &str, size: f32, w: f32, gap: f32) -> Vec<Glyph> {
+        let mut x = 0.0f32;
+        text.chars()
+            .map(|c| {
+                let g = Glyph {
+                    ch: c.to_string(),
+                    left: x,
+                    right: x + w,
+                    bottom: 0.0,
+                    top: size,
+                    baseline: 0.0,
+                    size,
+                    bold: false,
+                    italic: false,
+                    color: [0, 0, 0],
+                    invisible: false,
+                    font: "F".into(),
+                };
+                x += w + gap;
+                g
+            })
+            .collect()
+    }
+
+    fn text_of(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .flat_map(|l| l.segments.iter())
+            .flat_map(|s| s.runs.iter())
+            .map(|r| r.text.as_str())
+            .collect()
+    }
+
+    // Hở 0,3 em giữa 2 chữ Hán/Kana là bình thường (hộp glyph hẹp hơn ô chữ)
+    // — KHÔNG được thành dấu cách, nếu không mọi từ tiếng Nhật/Trung/Hàn bị
+    // xé vụn khi xuất HTML/XLSX/RTF.
+    #[test]
+    fn no_spurious_space_between_cjk_glyphs() {
+        let lines = build_lines(row("日本語テスト", 10.0, 10.0, 3.0), 1.6);
+        assert_eq!(text_of(&lines), "日本語テスト");
+    }
+
+    // Dấu cách toàn phần (1 em) giữa 2 chữ Hán vẫn phải nhận ra.
+    #[test]
+    fn real_wide_space_between_cjk_is_kept() {
+        let lines = build_lines(row("日本", 10.0, 10.0, 10.0), 1.6);
+        assert_eq!(text_of(&lines), "日 本");
+    }
+
+    // Chữ Latin giữ nguyên ngưỡng cũ: hở 0,3 em vẫn là dấu cách giữa từ.
+    #[test]
+    fn latin_gap_still_becomes_space() {
+        let lines = build_lines(row("ab", 10.0, 5.0, 3.0), 1.6);
+        assert_eq!(text_of(&lines), "a b");
+    }
 }
 
 // ---------------------------------------------------------------------------

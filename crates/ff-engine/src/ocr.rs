@@ -396,7 +396,18 @@ pub fn ocr_document(
     let mut document = pdfium
         .load_pdf_from_file(input, password)
         .map_err(|e| EngineError::Pdfium(e.to_string()))?;
-    let bytes = find_font_bytes(false, false)
+    // Font phải phủ được chữ OCR đọc ra: bộ Noto đóng gói không có chữ Hán–
+    // Kana–Hangul, dùng nó cho bản scan tiếng Nhật/Trung/Hàn thì lớp chữ ẩn
+    // toàn .notdef — tìm kiếm/bôi đen trên file "đã OCR" không ra gì.
+    let sample: String = per_page
+        .iter()
+        .flat_map(|(_, ws)| ws.iter())
+        .flat_map(|w| w.text.chars())
+        .collect::<std::collections::BTreeSet<char>>()
+        .into_iter()
+        .collect();
+    let bytes = crate::annot::find_font_bytes_covering(&sample, false, false)
+        .or_else(|| find_font_bytes(false, false))
         .ok_or_else(|| EngineError::Ocr("không tìm được font hệ thống cho lớp OCR".into()))?;
     let token = document
         .fonts_mut()
@@ -404,6 +415,13 @@ pub fn ocr_document(
         .map_err(|e| EngineError::Pdfium(format!("nạp font OCR: {e}")))?;
 
     for (page_index, words) in &per_page {
+        // Thêm lớp chữ ẩn kết thúc bằng `regenerate_content()`; trên trang vẽ
+        // chữ bằng font Type3, PDFium dựng lại content stream làm MẤT SẠCH
+        // chữ đó (xem `edit::apply_edits`). Bỏ qua trang này còn hơn đánh đổi
+        // nội dung sẵn có lấy một lớp OCR.
+        if crate::tounicode::page_uses_type3_font(input, *page_index) {
+            continue;
+        }
         let mut page = document
             .pages()
             .get(*page_index)

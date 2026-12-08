@@ -318,7 +318,13 @@ fn load_font(doc: &mut PdfDocument, st: &TextStyle, sample: &str) -> Result<PdfF
     if let Some(t) = tok {
         return Ok(t);
     }
+    // Font theo họ chữ phải PHỦ ĐỦ glyph của `sample`: Noto/Times/Courier
+    // không có chữ Hán–Kana–Hangul, ghi bằng chúng thì hình mờ / đầu-chân
+    // trang CJK ra toàn .notdef (mất chữ, không báo lỗi) → rơi về font phủ
+    // rộng của hệ điều hành.
     let bytes = family_font_bytes(st.font, b, i)
+        .filter(|by| !crate::fontmatch::lacks_glyphs(by, sample))
+        .or_else(|| crate::annot::find_font_bytes_covering(sample, b, i))
         .ok_or_else(|| EngineError::Pdfium("không tìm được font để ghi chữ".into()))?;
     doc.fonts_mut()
         .load_true_type_from_bytes(&bytes, true)

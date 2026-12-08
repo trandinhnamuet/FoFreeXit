@@ -127,6 +127,120 @@ pub(crate) fn coverage_ok(font_bytes: &[u8], text: &str) -> bool {
     false
 }
 
+/// Tên font "bản sao" của TeX/URW/Ghostscript → family base-14 tương đương.
+///
+/// Bài LaTeX (CMR12, NimbusRomNo9L, SFRM1000…) và tài liệu Ghostscript dùng
+/// những tên không tồn tại trên bất kỳ hệ điều hành nào. Không nhận ra thì
+/// mọi lần phải thay font, chữ SERIF của bài báo bị thay bằng font SANS mặc
+/// định — khác hẳn phần chữ xung quanh.
+fn clone_alias(key: &str) -> Option<&'static str> {
+    const SANS: &[&str] = &["nimbussanl", "nimbussans", "texgyreheros", "lmsans", "cmss", "phvr"];
+    const MONO: &[&str] =
+        &["nimbusmonl", "nimbusmono", "texgyrecursor", "lmmono", "cmtt", "sftt", "cmvtt", "pcrr"];
+    const SERIF: &[&str] = &[
+        "nimbusroman", "nimbusromno9l", "texgyretermes", "texgyrepagella", "lmroman",
+        "latinmodernroman", "centuryschl", "urwpalladiol", "urwbookmanl", "bitstreamcharter",
+        "charter", "ptmr", "cmr", "cmbx", "cmti", "cmsl", "cmcsc", "cmmi", "cmbxti", "cmdunh",
+        "sfrm", "sfbx", "sfti", "stixgeneral", "libertinusserif", "linlibertine", "minionpro",
+    ];
+    // Mono/sans xét TRƯỚC: "cmtt"/"cmss" cũng bắt đầu bằng "cm" như serif.
+    for (list, fam) in [(MONO, "couriernew"), (SANS, "arial"), (SERIF, "timesnewroman")] {
+        if list.iter().any(|p| key.starts_with(p)) {
+            return Some(fam);
+        }
+    }
+    None
+}
+
+/// Face ĐẦU TIÊN trong `font_bytes` (TTF/OTF/TTC) phủ hết glyph của `text`.
+/// None = không face nào phủ đủ (hoặc parse hỏng).
+pub(crate) fn covering_face(font_bytes: &[u8], text: &str) -> Option<u32> {
+    let n = ttf_parser::fonts_in_collection(font_bytes).unwrap_or(1).max(1);
+    'face: for i in 0..n {
+        let Ok(face) = ttf_parser::Face::parse(font_bytes, i) else { continue };
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if face.glyph_index(ch).is_none() {
+                continue 'face;
+            }
+        }
+        return Some(i);
+    }
+    None
+}
+
+/// Font ĐỌC ĐƯỢC nhưng THIẾU glyph cho `text`? Khác `!coverage_ok`: font
+/// không parse nổi (Type1 trần, định dạng lạ) trả `false` — không có cơ sở
+/// để loại nó, caller cứ dùng như trước.
+pub(crate) fn lacks_glyphs(font_bytes: &[u8], text: &str) -> bool {
+    let parsable = ttf_parser::fonts_in_collection(font_bytes).is_some()
+        || ttf_parser::Face::parse(font_bytes, 0).is_ok();
+    parsable && !coverage_ok(font_bytes, text)
+}
+
+/// Tách 1 face của TTC (`ttcf`) thành font sfnt ĐỘC LẬP.
+///
+/// Font CJK của Windows (msgothic.ttc, msyh.ttc…) là TTC; nhúng NGUYÊN khối
+/// TTC vào /FontFile2 là sai chuẩn (viewer khác không đọc được), nên phải
+/// dựng lại bảng directory chỉ với các bảng của face cần dùng. Không phải
+/// TTC (hoặc hỏng) → None, caller dùng nguyên bytes.
+pub(crate) fn ttc_face_to_sfnt(bytes: &[u8], index: u32) -> Option<Vec<u8>> {
+    if bytes.get(0..4)? != b"ttcf" {
+        return None;
+    }
+    let u16_at = |o: usize| -> Option<u16> { Some(u16::from_be_bytes(bytes.get(o..o + 2)?.try_into().ok()?)) };
+    let u32_at = |o: usize| -> Option<u32> { Some(u32::from_be_bytes(bytes.get(o..o + 4)?.try_into().ok()?)) };
+    let num_fonts = u32_at(8)?;
+    if index >= num_fonts {
+        return None;
+    }
+    let dir = u32_at(12 + index as usize * 4)? as usize;
+    let num_tables = u16_at(dir + 4)? as usize;
+    if num_tables == 0 || num_tables > 512 {
+        return None;
+    }
+    // (tag, checksum, dữ liệu) của từng bảng — offset trong TTC là tuyệt đối.
+    let mut tables: Vec<([u8; 4], u32, &[u8])> = Vec::with_capacity(num_tables);
+    for i in 0..num_tables {
+        let e = dir + 12 + i * 16;
+        let tag: [u8; 4] = bytes.get(e..e + 4)?.try_into().ok()?;
+        let checksum = u32_at(e + 4)?;
+        let off = u32_at(e + 8)? as usize;
+        let len = u32_at(e + 12)? as usize;
+        tables.push((tag, checksum, bytes.get(off..off + len)?));
+    }
+    tables.sort_by_key(|t| t.0);
+    let mut out = Vec::with_capacity(12 + num_tables * 16 + tables.iter().map(|t| t.2.len() + 3).sum::<usize>());
+    out.extend_from_slice(&u32_at(dir)?.to_be_bytes()); // sfntVersion của face
+    out.extend_from_slice(&(num_tables as u16).to_be_bytes());
+    // searchRange / entrySelector / rangeShift theo công thức sfnt.
+    let mut sel = 0u16;
+    while (1usize << (sel + 1)) <= num_tables {
+        sel += 1;
+    }
+    let search = (1u16 << sel) * 16;
+    out.extend_from_slice(&search.to_be_bytes());
+    out.extend_from_slice(&sel.to_be_bytes());
+    out.extend_from_slice(&((num_tables as u16) * 16 - search).to_be_bytes());
+    // Dữ liệu bảng nối ngay sau header (12) + directory (16 byte × số bảng).
+    let offset = 12 + num_tables * 16;
+    let mut data = Vec::new();
+    for (tag, checksum, body) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out.extend_from_slice(&((offset + data.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        data.extend_from_slice(body);
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+    }
+    out.extend_from_slice(&data);
+    Some(out)
+}
+
 /// Tìm font HỆ THỐNG cùng family (đúng đậm/nghiêng) — trả về bytes TTF.
 /// Family so khớp mềm theo `normalize_key` (chứa nhau, tối thiểu 4 ký tự).
 pub(crate) fn find_family_font_bytes(family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
@@ -135,12 +249,16 @@ pub(crate) fn find_family_font_bytes(family: &str, bold: bool, italic: bool) -> 
         return None;
     }
     // Alias các tên chuẩn PDF (base-14) → family hệ thống tương đương.
-    if key == "helvetica" || key == "helveticaneue" {
+    // So theo TIỀN TỐ: file thật hay dùng tên mở rộng ("HelveticaNeueLTStd",
+    // "TimesTen") mà không máy nào có font trùng tên.
+    if key.starts_with("helvetica") {
         key = "arial".into();
-    } else if key == "times" || key == "timesroman" {
+    } else if key.starts_with("timesroman") || key == "times" {
         key = "timesnewroman".into();
-    } else if key == "courier" {
+    } else if key.starts_with("courier") && key != "couriernew" {
         key = "couriernew".into();
+    } else if let Some(k) = clone_alias(&key) {
+        key = k.into();
     }
     let style_idx = match (bold, italic) {
         (false, false) => 0,
@@ -363,6 +481,45 @@ mod tests {
         os2[4..6].copy_from_slice(&400u16.to_be_bytes());
         os2[62..64].copy_from_slice(&0x0001u16.to_be_bytes()); // fsSelection ITALIC
         assert_eq!(style_from_font_bytes(&sfnt_one_table(b"OS/2", &os2)), (false, true));
+    }
+
+    // Tên font clone của TeX/URW phải quy về base-14 ĐÚNG KIỂU: bài LaTeX
+    // (serif) không được thay bằng font sans mặc định.
+    #[test]
+    fn tex_and_urw_clone_names_map_to_right_family() {
+        assert_eq!(clone_alias("nimbusromno9l"), Some("timesnewroman"));
+        assert_eq!(clone_alias("cmr12"), Some("timesnewroman"));
+        assert_eq!(clone_alias("sfrm1000"), Some("timesnewroman"));
+        assert_eq!(clone_alias("cmtt10"), Some("couriernew"));
+        assert_eq!(clone_alias("cmss10"), Some("arial"));
+        assert_eq!(clone_alias("nimbussanl"), Some("arial"));
+        assert_eq!(clone_alias("arial"), None);
+    }
+
+    // TTC (font CJK của Windows) phải tách được thành sfnt ĐỘC LẬP: nhúng
+    // nguyên khối 'ttcf' vào /FontFile2 là sai chuẩn PDF.
+    #[test]
+    fn ttc_face_extracted_as_standalone_sfnt() {
+        let mut head = [0u8; 54];
+        head[44..46].copy_from_slice(&0x0001u16.to_be_bytes());
+        let face = sfnt_one_table(b"head", &head);
+        // TTC 1 face: 'ttcf' + version + numFonts + offset tới directory.
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x00010000u32.to_be_bytes());
+        ttc.extend_from_slice(&1u32.to_be_bytes());
+        ttc.extend_from_slice(&16u32.to_be_bytes());
+        assert_eq!(ttc.len(), 16);
+        ttc.extend_from_slice(&face); // offset bảng trong face = tuyệt đối + 16
+        // Sửa offset bảng cho đúng vị trí trong TTC.
+        let off = 16 + 28u32;
+        ttc[16 + 20..16 + 24].copy_from_slice(&off.to_be_bytes());
+
+        let out = ttc_face_to_sfnt(&ttc, 0).expect("tách được face 0");
+        assert_eq!(&out[0..4], &0x00010000u32.to_be_bytes(), "phải là sfnt, không phải ttcf");
+        assert_eq!(style_from_font_bytes(&out), (true, false), "bảng head giữ nguyên nội dung");
+        assert!(ttc_face_to_sfnt(&ttc, 1).is_none(), "face ngoài phạm vi → None");
+        assert!(ttc_face_to_sfnt(&face, 0).is_none(), "không phải TTC → None");
     }
 
     #[test]

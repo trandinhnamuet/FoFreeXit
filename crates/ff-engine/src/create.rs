@@ -793,7 +793,9 @@ pub fn text_to_pdf(input: &Path, opts: &TextPdfOptions, output: &Path) -> Result
 pub fn text_string_to_pdf(text: &str, opts: &TextPdfOptions, output: &Path) -> Result<u32, EngineError> {
     let font_bytes = match &opts.font_path {
         Some(p) => std::fs::read(p)?,
-        None => crate::annot::find_font_bytes(false, false)
+        // Theo NỘI DUNG: bộ Noto đóng gói không có chữ Hán–Kana–Hangul, nếu
+        // cứ dùng nó thì .txt tiếng Nhật/Trung/Hàn ra PDF trắng trơn.
+        None => crate::annot::find_font_bytes_covering(text, false, false)
             .ok_or_else(|| err("không tìm được font Unicode (Noto/hệ thống) để tạo PDF văn bản"))?,
     };
     let face = ttf_parser::Face::parse(&font_bytes, 0).map_err(|e| err(format!("font lỗi: {e:?}")))?;
