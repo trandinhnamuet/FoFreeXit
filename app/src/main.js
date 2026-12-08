@@ -63,6 +63,22 @@ function displaySize(p) {
   };
 }
 
+// <renderw-start>
+// Bề rộng (px) gửi cho render_page ở khung xem chính. Zoom tối đa 500% × màn
+// HiDPI × trang khổ lớn (bản vẽ A0 ≈ 3200 px ở 100%) cho ảnh hàng tỉ điểm ảnh:
+// bitmap RGBA vài GB + chuỗi base64 hàng trăm MB qua IPC → app hết bộ nhớ hoặc
+// đơ cả phút (đo: bề rộng 20000 px trang Letter mất 108 s, 2 GB). Giới hạn TỔNG
+// điểm ảnh; vượt thì render nhỏ hơn và để CSS co giãn lên (cùng cách đang dùng
+// cho ảnh cũ trong lúc kéo zoom). Trang thường ở zoom thường không bị chạm tới.
+const MAX_RENDER_PIXELS = 48e6;
+function viewerRenderWidth(p, zoom, dpr) {
+  const w = Math.max(1, Math.round(p.widthPt * PT_PER_PX * zoom * dpr));
+  const h = w * (p.heightPt / p.widthPt);
+  if (!(w * h > MAX_RENDER_PIXELS)) return w;
+  return Math.max(1, Math.floor(Math.sqrt(MAX_RENDER_PIXELS * (p.widthPt / p.heightPt))));
+}
+// <renderw-end>
+
 // ---------- Toạ độ trang: không gian PDF (CHƯA xoay) <-> khung hiển thị ----------
 // Char box / kết quả tìm / annotation / redaction đều ở không gian người dùng
 // PDF CHƯA xoay; ảnh render (widthPt×heightPt) đã áp /Rotate và chỉ phủ hộp
@@ -475,6 +491,7 @@ function buildPages() {
   container.innerHTML = "";
   state.slots = [];
   state.visible.clear();
+  paintedPages.clear();
 
   for (const p of state.pages) {
     const slot = document.createElement("div");
@@ -562,6 +579,48 @@ function pumpRender() {
   }
 }
 
+// <evict-start>
+// Giới hạn bộ nhớ: mỗi trang đã vẽ giữ 1 ảnh PNG data URL (~1-2 MB chuỗi base64
+// cho trang khổ A4 ở màn HiDPI) + hộp ký tự + hàng trăm <span> lớp text. Không
+// giải phóng thì cuộn hết tài liệu 1000 trang là GIỮ LẠI cả nghìn ảnh (hàng GB
+// bộ nhớ WebView) và hàng chục nghìn node DOM. Chỉ giữ PAGE_KEEP trang đã vẽ
+// gần trang hiện tại nhất (+ mọi trang đang trong vùng nhìn); trang xa bị gỡ
+// ảnh/text, quay lại thì render lại (renderedZoom rỗng).
+const PAGE_KEEP = 24;
+const paintedPages = new Set(); // index các trang đang giữ ảnh đã vẽ
+
+function evictPage(idx) {
+  paintedPages.delete(idx);
+  const slot = state.slots[idx];
+  if (!slot) return;
+  slot._renderToken = (slot._renderToken || 0) + 1; // huỷ lần render đang bay
+  slot.dataset.renderedZoom = "";
+  const img = slot.querySelector("img");
+  if (img) img.remove();
+  const layer = slot.querySelector(".textlayer");
+  if (layer) layer.replaceChildren();
+  delete state.textLayers[idx];
+  if (!slot.querySelector(".ph")) {
+    const ph = document.createElement("div");
+    ph.className = "ph";
+    ph.textContent = t("viewer.pageN", { n: idx + 1 });
+    slot.insertBefore(ph, slot.firstChild);
+  }
+}
+
+function trimPaintedPages() {
+  if (paintedPages.size <= PAGE_KEEP) return;
+  const cur = state.current;
+  const far = [...paintedPages]
+    .filter((i) => !state.visible.has(i))
+    .sort((a, b) => Math.abs(b - cur) - Math.abs(a - cur));
+  for (const i of far) {
+    if (paintedPages.size <= PAGE_KEEP) break;
+    evictPage(i);
+  }
+}
+// <evict-end>
+
 async function renderSlot(idx) {
   const slot = state.slots[idx];
   if (!slot) return;
@@ -575,7 +634,7 @@ async function renderSlot(idx) {
     state.path === docPath && state.slots[idx] === slot && slot._renderToken === token;
 
   const p = state.pages[idx];
-  const renderWidth = Math.round(p.widthPt * PT_PER_PX * state.zoom * DPR);
+  const renderWidth = viewerRenderWidth(p, state.zoom, DPR);
   try {
     const dataUrl = await scheduleRender(
       () => Math.abs(idx - state.current),
@@ -604,6 +663,8 @@ async function renderSlot(idx) {
     img.src = dataUrl;
     const ph = slot.querySelector(".ph");
     if (ph) ph.remove();
+    paintedPages.add(idx);
+    trimPaintedPages();
     buildTextLayer(idx);
     drawAnnotsForPage(idx);
   } catch (e) {
@@ -630,6 +691,7 @@ async function buildTextLayer(idx) {
     try {
       boxes = await invoke("page_text_layer", { path, page: idx });
       if (loadSeq !== documentLoadSeq || state.path !== path || state.slots[idx] !== slot) return;
+      if (!paintedPages.has(idx)) return; // trang đã bị gỡ ảnh trong lúc chờ → đừng dựng lại text
       state.textLayers[idx] = boxes;
     } catch {
       return;
