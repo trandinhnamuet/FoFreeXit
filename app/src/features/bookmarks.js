@@ -807,19 +807,22 @@
   // ---------------- Lưu / bỏ ----------------
   async function save() {
     if (!isDirty()) { $("status").textContent = t("shell.nothingToSave"); return; }
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     // Lưu = ghi tệp mới rồi mở lại → chú thích chưa lưu sẽ mất: hỏi trước.
     if (state.annotSpecs.length && !$("saveAnnots").disabled) {
       const go = await confirmModal(t("bm.saveTitle"), t("bm.warnAnnots", { n: state.annotSpecs.length }), t("bm.saveAnyway"));
-      if (!go) return;
+      if (!go || !current()) return;
     }
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || !current()) return;
     const nb = treeDirty();
     const nl = bm.linkAdd.length + bm.linkRemove.size;
     $("status").textContent = t("common.loading");
     try {
       await invoke("bm_save", {
-        input: state.path,
+        input: path,
         output: out,
         tree: nb ? strip(bm.tree) : null,
         removeLinks: [...bm.linkRemove],
@@ -827,17 +830,22 @@
           pageIndex: l.pageIndex, rect: l.rect, destPage: l.destPage, destTop: l.destTop, uri: l.uri, border: l.border,
         })),
       });
+      if (!current()) return;
+      const docTok = bm.docTok;
       bm.path = null; // buộc nạp lại cả khi lưu đè đúng tệp đang mở
-      await loadDocument(out);
-      $("status").textContent = t("bm.saved", { file: shortName(out) });
+      if (await loadDocument(out) === "ok") $("status").textContent = t("bm.saved", { file: shortName(out) });
+      else if (state.path === path && bm.docTok === docTok && bm.path === null) bm.path = path;
     } catch (e) {
-      $("status").textContent = t("bm.err", { e });
+      if (current()) $("status").textContent = t("bm.err", { e });
     }
   }
 
   async function discard() {
     if (!isDirty()) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
     if (!(await confirmModal(t("bm.discardTitle"), t("bm.discardMsg"), t("bm.discardOk")))) return;
+    if (state.path !== path || documentLoadSeq !== loadSeq) return;
     change(() => {
       bm.tree = withIds(JSON.parse(bm.savedKey));
       bm.linkAdd = [];

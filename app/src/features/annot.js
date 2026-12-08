@@ -1334,6 +1334,9 @@
     };
   }
   async function save() {
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     finishEditing();
     cancelDraft();
     const specs = state.annotSpecs.filter((s) => !s.ext).map(markupDto);
@@ -1353,21 +1356,17 @@
     const n = specs.length + shapes.length + updates.length + deletes.length + replies.length;
     if (!n) return;
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || !current()) return;
     $("status").textContent = t("annx.saving");
     try {
       await invoke("annot_save", {
-        input: state.path, output: out, specs, shapes, updates, deletes, replies,
+        input: path, output: out, specs, shapes, updates, deletes, replies,
         author: X.author || null, date: pdfDateNow(),
       });
-      state.annotSpecs = [];
-      state.annotExisting = [];
-      X.orig.clear();
-      updateAnnotCount();
-      $("status").textContent = t("annot.saved", { n, file: shortName(out) });
-      loadDocument(out);
+      if (!current()) return;
+      if (await loadDocument(out) === "ok") $("status").textContent = t("annot.saved", { n, file: shortName(out) });
     } catch (e) {
-      $("status").textContent = t("annot.saveErr", { e });
+      if (current()) $("status").textContent = t("annot.saveErr", { e });
     }
   }
 
