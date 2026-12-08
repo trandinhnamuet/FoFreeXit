@@ -37,3 +37,30 @@ test("slow attachment list cannot replace the list of a newer document", async (
   assert.match(panel.innerHTML, /new\.txt/);
   assert.doesNotMatch(panel.innerHTML, /old\.txt/);
 });
+
+test("failed reopening after attachment save preserves pending changes", async () => {
+  const state = { path: "old.pdf" };
+  const messages = [];
+  const calls = [];
+  const context = {
+    state,
+    dirty: () => true,
+    invoke: (name) => {
+      calls.push(name);
+      return Promise.resolve(name === "pick_save_pdf" ? "saved.pdf" : undefined);
+    },
+    loadDocument: async () => "error",
+    t: (key) => key,
+    status: (message) => messages.push(message),
+    shortName: String,
+  };
+  const start = source.indexOf("    async function commit() {");
+  const end = source.indexOf("    async function discard() {", start);
+  assert.ok(start >= 0 && end > start);
+  runInNewContext("let documentLoadSeq = 0; let ops = [{ op: 'delete', key: 'attachment-1' }];\n" +
+    source.slice(start, end) + "\nglobalThis.getOps = () => ops;", context);
+  await context.commit();
+  assert.equal(context.getOps().length, 1);
+  assert.equal(messages.includes("ds.atCommitted"), false);
+  assert.deepEqual(calls, ["pick_save_pdf", "attach_apply"]);
+});

@@ -430,7 +430,7 @@
         if (!current()) return;
         closeModal();
         const total = SAN_ITEMS.reduce((a, [, f]) => a + (r[f] || 0), 0);
-        await loadDocument(out);
+        if (await loadDocument(out) !== "ok") return;
         status(t("ds.snDone", { n: total, k: r.unreferenced || 0, file: shortName(out) }));
       } catch (e) {
         if (current() && q("dsSnErr")) { q("dsSnErr").textContent = t("ds.err", { e }); q("dsSnOk").disabled = false; }
@@ -601,8 +601,7 @@
       try {
         await invoke("attach_apply", { input: p, ops: payload, output: out });
         if (state.path !== p || documentLoadSeq !== loadSeq) return;
-        ops = [];
-        await loadDocument(out);
+        if (await loadDocument(out) !== "ok") return;
         status(t("ds.atCommitted", { file: shortName(out) }));
       } catch (e) { status(t("ds.err", { e })); }
     }
@@ -794,7 +793,7 @@
         await invoke("docprops_write", { input: path, output: out, update });
         if (!current()) return;
         closeModal();
-        await loadDocument(out);
+        if (await loadDocument(out) !== "ok") return;
         status(t("ds.prSaved", { file: shortName(out) }));
       } catch (e) { if (current()) q("dsPrErr").textContent = t("ds.err", { e }); }
     });
@@ -917,7 +916,7 @@
         const n = await invoke("a11y_fix", { input: path, output: out, fixes: payload });
         if (!current()) return;
         closeModal();
-        await loadDocument(out);
+        if (await loadDocument(out) !== "ok") return;
         status(t("ds.a11yFixed", { n, file: shortName(out) }));
         runCheck(quick); // kiểm tra lại bản đã sửa
       } catch (e) {
@@ -1019,7 +1018,7 @@
         const n = await invoke("a11y_set_alt", { input: path, output: out, alts });
         if (!current()) return;
         closeModal();
-        await loadDocument(out);
+        if (await loadDocument(out) !== "ok") return;
         status(t("ds.altSaved", { n, file: shortName(out) }));
       } catch (e) { if (current() && q("dsAltErr")) q("dsAltErr").textContent = t("ds.err", { e }); }
     });
