@@ -624,10 +624,15 @@
 
   async function openProperties() {
     if (!needDoc()) return;
+    const path = state.path;
+    const original = originalPath || path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     let p;
     try {
-      p = await invoke("docprops_read", { path: state.path, original: originalPath || state.path });
-    } catch (e) { status(t("ds.err", { e })); return; }
+      p = await invoke("docprops_read", { path, original });
+    } catch (e) { if (current()) status(t("ds.err", { e })); return; }
+    if (!current()) return;
     const mm = (pt) => (pt * 25.4 / 72).toFixed(1);
     const yes = (b) => esc(b ? t("ds.yes") : t("ds.no"));
     const kv = (rows) => `<table class="kv">${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="ds-wrap">${v}</td></tr>`).join("")}</table>`;
@@ -756,16 +761,18 @@
     box.addEventListener("change", sync);
     q("dsPrClose").addEventListener("click", closeModal);
     q("dsPrSave").addEventListener("click", async () => {
+      if (!current()) { closeModal(); return; }
       const update = changes();
       if (!Object.keys(update).length) return;
       const out = await invoke("pick_save_pdf");
-      if (!out) return;
+      if (!out || !current()) return;
       try {
-        await invoke("docprops_write", { input: state.path, output: out, update });
+        await invoke("docprops_write", { input: path, output: out, update });
+        if (!current()) return;
         closeModal();
         await loadDocument(out);
         status(t("ds.prSaved", { file: shortName(out) }));
-      } catch (e) { q("dsPrErr").textContent = t("ds.err", { e }); }
+      } catch (e) { if (current()) q("dsPrErr").textContent = t("ds.err", { e }); }
     });
   }
 
@@ -919,6 +926,9 @@
 
   async function openAltText() {
     if (!needDoc()) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     const box = openWide(esc(t("ds.altTitle")), `
       <p class="muted">${esc(t("ds.altIntro"))}</p>
       <div id="dsAltBody" class="ds-alt"><div class="muted">${esc(t("common.loading"))}</div></div>
@@ -928,11 +938,12 @@
     q("dsAltClose").addEventListener("click", closeModal);
     let figs;
     try {
-      figs = await invoke("a11y_figures", { input: state.path });
+      figs = await invoke("a11y_figures", { input: path });
     } catch (e) {
-      if (q("dsAltErr")) q("dsAltErr").textContent = t("ds.err", { e });
+      if (current() && q("dsAltErr")) q("dsAltErr").textContent = t("ds.err", { e });
       return;
     }
+    if (!current()) { closeModal(); return; }
     if (!q("dsAltBody")) return;
     if (!figs.length) {
       q("dsAltBody").innerHTML = `<p>${esc(t("ds.altNone"))}</p>`;
@@ -956,33 +967,37 @@
     box.querySelectorAll("[data-goto]").forEach((b) => b.addEventListener("click", () => { closeModal(); goToPage(Number(b.dataset.goto)); }));
     // Ảnh thu nhỏ vùng hình (render trang 1 lần mỗi trang).
     const pageImgs = new Map();
-    const p = state.path;
     for (let i = 0; i < figs.length; i++) {
+      if (!current()) return;
       const f = figs[i];
       if (f.pageIndex == null) continue;
       const pg = state.pages[f.pageIndex];
       if (!pg) continue;
       try {
-        if (!pageImgs.has(f.pageIndex)) pageImgs.set(f.pageIndex, await invoke("render_page", { path: p, page: f.pageIndex, width: 700 }));
+        if (!pageImgs.has(f.pageIndex)) pageImgs.set(f.pageIndex, await invoke("render_page", { path, page: f.pageIndex, width: 700 }));
+        if (!current()) return;
         const src = pageImgs.get(f.pageIndex);
         const url = f.rect ? await cropImage(src, f.rect, pg.widthPt, pg.heightPt) : src;
+        if (!current()) return;
         const holder = box.querySelector("#dsFig" + i);
         if (!holder || !url) continue;
         holder.innerHTML = `<img alt="" src="${url}">`;
       } catch (_) { /* thiếu ảnh thu nhỏ không chặn việc nhập */ }
     }
     q("dsAltSave").addEventListener("click", async () => {
+      if (!current()) { closeModal(); return; }
       const alts = figs.map((f, i) => ({ id: f.id, alt: box.querySelector(`[data-fig="${i}"]`).value.trim(), old: (f.alt || "").trim() }))
         .filter((a) => a.alt !== a.old).map(({ id, alt }) => ({ id, alt }));
       if (!alts.length) return;
       const out = await invoke("pick_save_pdf");
-      if (!out) return;
+      if (!out || !current()) return;
       try {
-        const n = await invoke("a11y_set_alt", { input: state.path, output: out, alts });
+        const n = await invoke("a11y_set_alt", { input: path, output: out, alts });
+        if (!current()) return;
         closeModal();
         await loadDocument(out);
         status(t("ds.altSaved", { n, file: shortName(out) }));
-      } catch (e) { if (q("dsAltErr")) q("dsAltErr").textContent = t("ds.err", { e }); }
+      } catch (e) { if (current() && q("dsAltErr")) q("dsAltErr").textContent = t("ds.err", { e }); }
     });
   }
 
