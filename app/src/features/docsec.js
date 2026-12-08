@@ -355,6 +355,9 @@
   ];
   async function openSanitize() {
     if (!needDoc()) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     const box = openWide(esc(t("ds.snTitle")), `
       <p class="muted">${esc(t("ds.snIntro"))}</p>
       <div id="dsSnBody" class="ds-san"><div class="muted">${esc(t("ds.snExamining"))}</div></div>
@@ -364,11 +367,12 @@
     q("dsSnCancel").addEventListener("click", closeModal);
     let rep;
     try {
-      rep = await invoke("sanitize_examine", { input: state.path });
+      rep = await invoke("sanitize_examine", { input: path });
     } catch (e) {
-      if (q("dsSnErr")) q("dsSnErr").textContent = t("ds.err", { e });
+      if (current() && q("dsSnErr")) q("dsSnErr").textContent = t("ds.err", { e });
       return;
     }
+    if (!current()) { if (box.isConnected) closeModal(); return; }
     if (!q("dsSnBody")) return;
     const rows = SAN_ITEMS.map(([key, field]) => {
       const n = rep[field] || 0;
@@ -407,6 +411,7 @@
     if (!boxes().length) q("dsSnErr").textContent = t("ds.snNothing");
     sync();
     q("dsSnOk").addEventListener("click", async () => {
+      if (!current()) { if (box.isConnected) closeModal(); return; }
       const on = (k) => { const c = box.querySelector(`[data-san=${k}]`); return !!(c && c.checked && !c.disabled); };
       const options = {
         metadata: on("metadata"), comments: on("comments"),
@@ -417,16 +422,18 @@
       };
       const out = await invoke("pick_save_pdf");
       if (!out) return;
+      if (!current()) return;
       q("dsSnOk").disabled = true;
       q("dsSnErr").textContent = t("ds.snWorking");
       try {
-        const r = await invoke("sanitize_apply", { input: state.path, output: out, options });
+        const r = await invoke("sanitize_apply", { input: path, output: out, options });
+        if (!current()) return;
         closeModal();
         const total = SAN_ITEMS.reduce((a, [, f]) => a + (r[f] || 0), 0);
         await loadDocument(out);
         status(t("ds.snDone", { n: total, k: r.unreferenced || 0, file: shortName(out) }));
       } catch (e) {
-        if (q("dsSnErr")) { q("dsSnErr").textContent = t("ds.err", { e }); q("dsSnOk").disabled = false; }
+        if (current() && q("dsSnErr")) { q("dsSnErr").textContent = t("ds.err", { e }); q("dsSnOk").disabled = false; }
       }
     });
   }
@@ -781,6 +788,9 @@
 
   async function runCheck(quick) {
     if (!needDoc()) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     const box = openWide(esc(t(quick ? "ds.a11yQuickTitle" : "ds.a11yFullTitle")), `
       <div id="dsA11yBody"><div class="muted">${esc(t("ds.a11yChecking"))}</div></div>
       <div class="err" id="dsA11yErr"></div>
@@ -790,11 +800,12 @@
     q("dsA11yAlt").addEventListener("click", () => { closeModal(); openAltText(); });
     let checks;
     try {
-      checks = await invoke("a11y_check", { input: state.path, quick });
+      checks = await invoke("a11y_check", { input: path, quick });
     } catch (e) {
-      if (q("dsA11yErr")) q("dsA11yErr").textContent = t("ds.err", { e });
+      if (current() && q("dsA11yErr")) q("dsA11yErr").textContent = t("ds.err", { e });
       return;
     }
+    if (!current()) { if (box.isConnected) closeModal(); return; }
     if (!q("dsA11yBody")) return;
     const fixes = {};
     const stem = docName().replace(/\.pdf$/i, "");
@@ -861,8 +872,10 @@
       });
     });
     q("dsA11ySave").addEventListener("click", async () => {
+      if (!current()) { if (box.isConnected) closeModal(); return; }
       const out = await invoke("pick_save_pdf");
       if (!out) return;
+      if (!current()) return;
       const payload = {
         title: fixes.title || null, lang: fixes.lang || null, displayDocTitle: !!fixes.displayDocTitle,
         tabOrder: !!fixes.tabOrder, fieldTooltips: !!fixes.fieldTooltips,
@@ -870,13 +883,14 @@
       };
       q("dsA11ySave").disabled = true;
       try {
-        const n = await invoke("a11y_fix", { input: state.path, output: out, fixes: payload });
+        const n = await invoke("a11y_fix", { input: path, output: out, fixes: payload });
+        if (!current()) return;
         closeModal();
         await loadDocument(out);
         status(t("ds.a11yFixed", { n, file: shortName(out) }));
         runCheck(quick); // kiểm tra lại bản đã sửa
       } catch (e) {
-        if (q("dsA11yErr")) { q("dsA11yErr").textContent = t("ds.err", { e }); q("dsA11ySave").disabled = false; }
+        if (current() && q("dsA11yErr")) { q("dsA11yErr").textContent = t("ds.err", { e }); q("dsA11ySave").disabled = false; }
       }
     });
   }
