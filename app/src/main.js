@@ -331,7 +331,7 @@ async function loadDocument(path) {
     invoke("organize_identity_plan", { path: openedPath, password: null })
       .then((plan) => {
         // Chỉ thay khi vẫn là tài liệu này và plan tạm chưa bị người dùng sửa.
-        if (state.path !== openedPath || JSON.stringify(state.pagePlan) !== tmpJson) return;
+        if (seq !== documentLoadSeq || state.path !== openedPath || JSON.stringify(state.pagePlan) !== tmpJson) return;
         state.pagePlan = plan;
         if (state.organizeMode && JSON.stringify(plan) !== tmpJson) buildOrganizeGrid();
       })
