@@ -1150,8 +1150,10 @@
   async function resetValues(mode) {
     const fillable = FX.widgets.filter((w) => !w.readOnly && !["button", "signature"].includes(w.kind));
     if (!fillable.length) { $("status").textContent = t("fx.noFields"); return; }
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
     const ok = await confirmModal(t(mode === "clear" ? "fx.clearTitle" : "fx.resetTitle"), t(mode === "clear" ? "fx.clearMsg" : "fx.resetMsg"), t(mode === "clear" ? "fx.clearAll" : "fx.resetDefaults"));
-    if (!ok) return;
+    if (!ok || state.path !== path || documentLoadSeq !== loadSeq) return;
     const done = new Set();
     for (const w of fillable) {
       if (done.has(w.name)) continue;

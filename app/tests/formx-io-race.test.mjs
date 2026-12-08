@@ -79,3 +79,22 @@ test("form save cannot apply old edits to a PDF opened during the save picker", 
   await saving;
   assert.deepEqual(calls, ["pick_save_pdf"]);
 });
+
+test("reset confirmation for an old PDF cannot change values in a new PDF", async () => {
+  const state = { path: "old.pdf" };
+  const FX = { widgets: [{ name: "field", kind: "text", readOnly: false, defaultValue: "old" }] };
+  let finishConfirm;
+  let writes = 0;
+  const context = {
+    state, FX,
+    t: (key) => key,
+    confirmModal: () => new Promise((resolve) => { finishConfirm = resolve; }),
+    setPending: () => { writes++; },
+  };
+  runInNewContext("let documentLoadSeq = 0;\n" + functionSource("resetValues"), context);
+  const resetting = context.resetValues("reset");
+  state.path = "new.pdf";
+  finishConfirm(true);
+  await resetting;
+  assert.equal(writes, 0);
+});
