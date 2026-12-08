@@ -1044,9 +1044,13 @@
   async function verifyPanel(pathOverride) {
     const target = typeof pathOverride === "string" ? pathOverride : state.path;
     if (!target) { status(t("sx.noDoc")); return; }
+    const docPath = state.path;
+    const docSeq = documentLoadSeq;
+    const current = () => state.path === docPath && documentLoadSeq === docSeq;
     let checks;
     try { checks = await invoke("signx_verify", { input: target }); }
-    catch (e) { actionMsg("secHint", t("sx.errVerify", { e })); return; }
+    catch (e) { if (current()) actionMsg("secHint", t("sx.errVerify", { e })); return; }
+    if (!current()) return;
     const rows = checks.map((c) => {
       const st = sigStatus(c);
       const kv = (k, v) => (v ? `<tr><td>${esc(t(k))}</td><td>${esc(v)}</td></tr>` : "");
@@ -1080,11 +1084,12 @@
   // Mở tài liệu có chữ ký → báo trạng thái ở thanh dưới (như thanh chữ ký Foxit).
   async function backgroundVerify() {
     const p = state.path;
+    const docSeq = documentLoadSeq;
     state.sigCount = 0;
     if (!p) return;
     try {
       const checks = await invoke("signx_verify", { input: p });
-      if (state.path !== p) return;
+      if (state.path !== p || documentLoadSeq !== docSeq) return;
       state.sigCount = checks.length;
       if (!checks.length) return;
       const ok = checks.every((c) => c.intact && (c.coversDocument || c.laterChangesAreSignatures));

@@ -62,3 +62,23 @@ test("fill and sign cannot apply old marks to a PDF opened during the save picke
   assert.deepEqual(calls, ["pick_save_pdf"]);
   assert.equal(fs.items.length, 1);
 });
+
+test("signature verification from an earlier load of the same PDF is ignored", async () => {
+  const state = { path: "same.pdf", sigCount: 0 };
+  let finishVerify;
+  let dialogs = 0;
+  const context = {
+    state,
+    invoke: () => new Promise((resolve) => { finishVerify = resolve; }),
+    openModal: () => { dialogs++; },
+  };
+  const start = source.indexOf("  async function verifyPanel(pathOverride) {");
+  const end = source.indexOf("  // Mở tài liệu có chữ ký", start);
+  assert.ok(start >= 0 && end > start);
+  runInNewContext("let documentLoadSeq = 0;\n" + source.slice(start, end) + "\nglobalThis.bumpLoad = () => documentLoadSeq++;", context);
+  const verifying = context.verifyPanel();
+  context.bumpLoad();
+  finishVerify([{ intact: true }]);
+  await verifying;
+  assert.equal(dialogs, 0);
+});
