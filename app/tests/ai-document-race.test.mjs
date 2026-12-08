@@ -60,3 +60,22 @@ test("AI cannot run tools on a document opened after the request began", async (
   await sending;
   assert.equal(toolCalls, 0);
 });
+
+test("AI does not start a request for a document replaced while settings load", async () => {
+  let finishSettings;
+  let requestCount = 0;
+  const state = { path: "old.pdf" };
+  const context = {
+    state,
+    AI: { settings: null, busy: false },
+    loadSettings: () => new Promise((resolve) => { finishSettings = resolve; }),
+    ensureReady: () => true,
+    aiRequest: () => { requestCount++; },
+  };
+  runInNewContext("let documentLoadSeq = 0;\n" + extractBlock("  async function send(prompt, display, opts) {"), context);
+  const sending = context.send("summarize", "summarize", {});
+  state.path = "new.pdf";
+  finishSettings();
+  assert.equal(await sending, null);
+  assert.equal(requestCount, 0);
+});

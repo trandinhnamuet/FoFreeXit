@@ -474,11 +474,11 @@
   ///       noDocs, exportable, copyLast.
   async function send(prompt, display, opts) {
     opts = opts || {};
-    if (!AI.settings) await loadSettings();
-    if (!ensureReady() || AI.busy) return null;
     const docPath = state.path;
     const docLoadSeq = documentLoadSeq;
     const sameDocument = () => state.path === docPath && documentLoadSeq === docLoadSeq;
+    if (!AI.settings) await loadSettings();
+    if (!sameDocument() || !ensureReady() || AI.busy) return null;
     openPanel(true);
     const snapshot = AI.messages.length;
     AI.messages.push({ role: "user", content: prompt });
