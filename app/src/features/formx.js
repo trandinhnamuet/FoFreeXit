@@ -1169,10 +1169,14 @@
 
   async function importData(kind) {
     if (!state.path) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     const f = await invoke("formx_pick_import", { kind });
-    if (!f) return;
+    if (!f || !current()) return;
     try {
       const rows = await invoke("formx_read_data", { data: f });
+      if (!current()) return;
       let n = 0;
       for (const [name, value, values] of rows) {
         const w = FX.widgets.find((x) => x.name === name);
@@ -1187,31 +1191,43 @@
       refreshAllStates();
       actionMsg("formHint", t("fx.imported", { n, file: shortName(f) }));
     } catch (e) {
-      actionMsg("formHint", t("fx.err", { e }));
+      if (current()) actionMsg("formHint", t("fx.err", { e }));
     }
   }
 
   async function exportData(kind) {
     if (!state.path) return;
-    const base = shortName(FX.path || state.path).replace(/\.pdf$/i, "");
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
+    const base = shortName(FX.path || path).replace(/\.pdf$/i, "");
     const out = await invoke("formx_pick_export", { kind, base });
-    if (!out) return;
+    if (!out || !current()) return;
+    let temp = null;
     try {
-      let src = state.path;
+      let src = path;
       // Giá trị đang điền dở cũng được xuất (ghi tạm ra file rồi xuất từ đó).
       if (FX.pending.size) {
-        src = await tempFilePath(`ff_fx_export_${Date.now()}.pdf`);
-        await invoke("formx_apply", { input: state.path, creates: [], edits: [], fills: fillsArr(), output: src });
+        temp = await tempFilePath(`ff_edit_fx_export_${Date.now()}.pdf`);
+        if (!current()) return;
+        src = temp;
+        await invoke("formx_apply", { input: path, creates: [], edits: [], fills: fillsArr(), output: src });
+        if (!current()) return;
       }
       await invoke("formx_export", { input: src, output: out });
-      actionMsg("formHint", t("fx.exported", { file: shortName(out) }));
+      if (current()) actionMsg("formHint", t("fx.exported", { file: shortName(out) }));
     } catch (e) {
-      actionMsg("formHint", t("fx.err", { e }));
+      if (current()) actionMsg("formHint", t("fx.err", { e }));
+    } finally {
+      if (temp) invoke("edit_cleanup", { paths: [temp] }).catch(() => {});
     }
   }
 
   async function save() {
     if (!state.path || !FX.dirtyCount()) { $("status").textContent = t("shell.nothingToSave"); return; }
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     if (document.activeElement && document.activeElement.classList.contains("fx-ctl")) document.activeElement.blur();
     // Trường bắt buộc còn trống → viền đỏ + hỏi trước khi lưu (như Foxit).
     const missing = [];
@@ -1225,20 +1241,22 @@
     if (missing.length) {
       const list = missing.slice(0, 8).map((w) => w.tooltip || w.name).join(", ") + (missing.length > 8 ? "…" : "");
       const ok = await confirmModal(t("fx.reqTitle"), t("fx.reqMsg", { n: missing.length, list }), t("fx.saveAnyway"));
+      if (!current()) return;
       if (!ok) { focusWidget(missing[0]); return; }
     }
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || !current()) return;
     const edits = [...FX.edits.entries()].map(([widgetId, e]) => ({ widgetId, delete: !!e.delete, rect: e.rect || null, props: e.props || null }));
     actionMsg("formHint", t("fx.saving"));
     try {
-      const n = await invoke("formx_apply", { input: state.path, creates: FX.creates.map((c) => c.spec), edits, fills: fillsArr(), output: out });
+      const n = await invoke("formx_apply", { input: path, creates: FX.creates.map((c) => c.spec), edits, fills: fillsArr(), output: out });
+      if (!current()) return;
       const msg = t("fx.saved", { file: shortName(out), n });
-      await loadDocument(out);
+      if (await loadDocument(out) !== "ok") return;
       actionMsg("formHint", msg);
       if (state.formMode) refreshFormCount();
     } catch (e) {
-      actionMsg("formHint", t("fx.errSave", { e }));
+      if (current()) actionMsg("formHint", t("fx.errSave", { e }));
     }
   }
   FX.save = save;
