@@ -56,15 +56,29 @@ function qpdfClean(f) {
 let app;
 try {
   // Khởi động có thử lại: WebView2 trên máy CI đôi khi chậm.
+  const launchErrors = [];
   for (let attempt = 1; attempt <= 3 && !app; attempt++) {
     try {
-      app = await launchApp({ exe: EXE, port: 9390, tag: "smoke", env: { FOFREEXIT_QPDF_PATH: QPDF } });
+      app = await launchApp({ exe: EXE, port: 9390 + attempt, tag: "smoke" + attempt, env: { FOFREEXIT_QPDF_PATH: QPDF } });
     } catch (e) {
+      launchErrors.push(`#${attempt}: ${String(e.message).replace(/\s+/g, " ").slice(0, 300)}`);
       console.log(`khởi động lần ${attempt} lỗi: ${e.message}`);
       await sleep(3000);
     }
   }
-  if (!app) throw new Error("không bật được app sau 3 lần thử");
+  if (!app) {
+    // Chẩn đoán môi trường: exe có đúng chỗ không, WebView2 Runtime có không.
+    const diag = [];
+    diag.push(`exe=${EXE} tồn tại=${fs.existsSync(EXE)}`);
+    diag.push(`qpdf=${QPDF} tồn tại=${fs.existsSync(QPDF)}`);
+    try {
+      const wv = execFileSync("reg", ["query",
+        "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+        "/v", "pv"], { encoding: "utf8", timeout: 20000 });
+      diag.push(`WebView2=${wv.trim().split(/\s+/).pop()}`);
+    } catch { diag.push("WebView2=KHÔNG THẤY trong registry"); }
+    throw new Error(`không bật được app sau 3 lần thử. ${launchErrors.join(" ")} | ${diag.join(" | ")}`);
+  }
   await sleep(2500);
 
   // Gọi lệnh backend, trả {ok, v|e} để thấy ĐÚNG thông điệp lỗi.
