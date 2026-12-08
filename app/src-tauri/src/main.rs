@@ -17,6 +17,7 @@ mod cmd_create;
 mod cmd_formx;
 mod cmd_signx;
 mod runtime;
+mod startup_watchdog;
 #[allow(dead_code)] // write_pack chỉ dùng ở build.rs + test
 mod runtime_pack;
 
@@ -1496,6 +1497,7 @@ fn pick_image(app: tauri::AppHandle) -> Option<String> {
 }
 
 fn main() {
+    startup_watchdog::start();
     // Bản 1 file: pdfium.dll/qpdf/fonts nhúng trong exe → giải nén ra
     // %LOCALAPPDATA%\FoFreeXit\runtime\<id>\ rồi trỏ engine tới đó (biến môi
     // trường user tự đặt vẫn được ưu tiên). Build dev: None, dò như cũ.
@@ -1526,10 +1528,10 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(cmd_ai::AiState::default())
         .setup(|app| {
+            use tauri::Manager;
             // Cửa sổ tạo ẨN (tauri.conf.json visible:false) — UI gọi show()
             // khi frontend SẴN SÀNG để user không thấy khung trắng đơ lúc
             // WebView khởi tạo. Lưới an toàn: JS lỗi sớm thì vẫn hiện sau 4s.
-            use tauri::Manager;
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(4));
@@ -1548,6 +1550,11 @@ fn main() {
                 let _ = pdfium_instance();
             });
             Ok(())
+        })
+        .on_page_load(|_, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                startup_watchdog::ready();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             open_document,
