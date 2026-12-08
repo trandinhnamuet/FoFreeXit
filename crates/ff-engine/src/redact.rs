@@ -143,6 +143,7 @@ pub fn redact_areas_styled(
         .map_err(|e| EngineError::Pdfium(e.to_string()))?;
 
     struct NewImg {
+        source_index: usize,
         bounds: Rect,
         img: image::DynamicImage,
     }
@@ -187,7 +188,7 @@ pub fn redact_areas_styled(
                                     }
                                 }
                             }
-                            new_imgs.push(NewImg { bounds: b, img: image::DynamicImage::ImageRgba8(rgba) });
+                            new_imgs.push(NewImg { source_index: i, bounds: b, img: image::DynamicImage::ImageRgba8(rgba) });
                             to_remove.push(i);
                         }
                         None => to_remove.push(i),
@@ -197,7 +198,7 @@ pub fn redact_areas_styled(
                     // Tỉa theo KÝ TỰ; không chắc chắn (xoay/không đọc được font)
                     // → xoá NGUYÊN object (an toàn: thà thừa còn hơn sót).
                     to_remove.push(i);
-                    if let Some(trim) = plan_text_trim(&obj, &b, areas, &char_boxes) {
+                    if let Some(trim) = plan_text_trim(i, &obj, &b, areas, &char_boxes) {
                         if !trim.segments.is_empty() {
                             text_trims.push(trim);
                         }
@@ -244,43 +245,56 @@ pub fn redact_areas_styled(
         // Xoá theo index GIẢM DẦN (bẫy Drop của PDFium → mem::forget).
         to_remove.sort_unstable();
         to_remove.dedup();
-        for idx in to_remove.into_iter().rev() {
+        for &idx in to_remove.iter().rev() {
             let removed = page.objects_mut().remove_object_at_index(idx).map_err(err)?;
             std::mem::forget(removed);
         }
 
-        // Tạo lại các đoạn chữ GIỮ LẠI (tỉa theo ký tự).
-        for (trim, token) in text_trims.iter().zip(trim_tokens.iter()) {
-            let (a, b, c, d) = trim.linear;
-            for seg in &trim.segments {
-                let mut o = page
-                    .objects_mut()
-                    .create_text_object(
-                        PdfPoints::ZERO,
-                        PdfPoints::ZERO,
-                        seg.text.clone(),
-                        *token,
-                        PdfPoints::new(trim.tf),
-                    )
-                    .map_err(err)?;
-                o.apply_matrix(PdfMatrix::new(a, b, c, d, seg.left, seg.baseline)).map_err(err)?;
-                o.set_fill_color(trim.color).map_err(err)?;
+        // PDFium thêm object mới ở CUỐI trang; đặt chúng lại vào vị trí gốc
+        // để thứ tự copy/tìm chữ và lớp vẽ của ảnh không bị đảo.
+        enum Replacement { Text(usize), Image(usize) }
+        let mut replacements: Vec<(usize, Replacement)> = text_trims.iter().enumerate()
+            .map(|(i, t)| (t.source_index, Replacement::Text(i)))
+            .chain(new_imgs.iter().enumerate().map(|(i, img)| (img.source_index, Replacement::Image(i))))
+            .collect();
+        replacements.sort_by_key(|(index, _)| *index);
+        let mut inserted = 0;
+        for (source_index, replacement) in replacements {
+            let removed_before = to_remove.partition_point(|&index| index < source_index);
+            let mut position = source_index - removed_before + inserted;
+            match replacement {
+                Replacement::Text(i) => {
+                    let trim = &text_trims[i];
+                    let (a, b, c, d) = trim.linear;
+                    for seg in &trim.segments {
+                        let mut o = page.objects_mut().create_text_object(
+                            PdfPoints::ZERO, PdfPoints::ZERO, seg.text.clone(), trim_tokens[i], PdfPoints::new(trim.tf),
+                        ).map_err(err)?;
+                        o.apply_matrix(PdfMatrix::new(a, b, c, d, seg.left, seg.baseline)).map_err(err)?;
+                        o.set_fill_color(trim.color).map_err(err)?;
+                        drop(o);
+                        let last = page.objects().len() - 1;
+                        let detached = page.objects_mut().remove_object_at_index(last).map_err(err)?;
+                        page.objects_mut().insert_object_at_index(position, detached).map_err(err)?;
+                        position += 1;
+                        inserted += 1;
+                    }
+                }
+                Replacement::Image(i) => {
+                    let ni = &new_imgs[i];
+                    let w = (ni.bounds.right - ni.bounds.left).max(1.0);
+                    let h = (ni.bounds.top - ni.bounds.bottom).max(1.0);
+                    let o = page.objects_mut().create_image_object(
+                        PdfPoints::new(ni.bounds.left), PdfPoints::new(ni.bounds.bottom), &ni.img,
+                        Some(PdfPoints::new(w)), Some(PdfPoints::new(h)),
+                    ).map_err(err)?;
+                    drop(o);
+                    let last = page.objects().len() - 1;
+                    let detached = page.objects_mut().remove_object_at_index(last).map_err(err)?;
+                    page.objects_mut().insert_object_at_index(position, detached).map_err(err)?;
+                    inserted += 1;
+                }
             }
-        }
-
-        // Đặt lại ảnh đã bôi đen (giữ khung cũ).
-        for ni in &new_imgs {
-            let w = (ni.bounds.right - ni.bounds.left).max(1.0);
-            let h = (ni.bounds.top - ni.bounds.bottom).max(1.0);
-            page.objects_mut()
-                .create_image_object(
-                    PdfPoints::new(ni.bounds.left),
-                    PdfPoints::new(ni.bounds.bottom),
-                    &ni.img,
-                    Some(PdfPoints::new(w)),
-                    Some(PdfPoints::new(h)),
-                )
-                .map_err(err)?;
         }
 
         // Khối màu phủ mỗi vùng — dấu hiệu thị giác chuẩn của redaction.
@@ -412,6 +426,7 @@ fn layout_overlay(text: &str, face: &ttf_parser::Face, a: &Rect, style: &RedactS
 /// Lập kế hoạch tỉa 1 text object theo ký tự. Trả None nếu không chắc chắn
 /// (xoay/nghiêng, không đọc được font, không map được char box) → caller xoá cả.
 fn plan_text_trim(
+    source_index: usize,
     obj: &PdfPageObject,
     bounds: &Rect,
     areas: &[Rect],
@@ -473,7 +488,7 @@ fn plan_text_trim(
         segments.push(KeptSegment { text: cur, left: cur_left, baseline });
     }
 
-    Some(TextTrimPlan { segments, tf, linear: (m.a(), m.b(), m.c(), m.d()), color, font_bytes })
+    Some(TextTrimPlan { source_index, segments, tf, linear: (m.a(), m.b(), m.c(), m.d()), color, font_bytes })
 }
 
 /// Chọn bytes font để dựng lại đoạn giữ: ưu tiên font NHÚNG gốc, sau đó font
@@ -494,6 +509,7 @@ fn pick_font_bytes(t: &PdfPageTextObject) -> Option<Vec<u8>> {
 
 /// Kết quả `plan_text_trim` (đặt ngoài để dùng trong chữ ký hàm trên).
 struct TextTrimPlan {
+    source_index: usize,
     segments: Vec<KeptSegment>,
     tf: f32,
     linear: (f32, f32, f32, f32),

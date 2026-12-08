@@ -124,13 +124,19 @@ fn redact_blacks_out_image_pixels_for_real() {
         &pdf,
         &sample(),
         0,
-        &[EditOp::AddImage {
-            x: 300.0,
-            y: 500.0,
-            width_pt: 100.0,
-            height_pt: 80.0,
-            image_path: png.to_string_lossy().into_owned(),
-        }],
+        &[
+            EditOp::AddImage {
+                x: 300.0,
+                y: 500.0,
+                width_pt: 100.0,
+                height_pt: 80.0,
+                image_path: png.to_string_lossy().into_owned(),
+            },
+            EditOp::AddText {
+                x: 50.0, y: 450.0, text: "AFTERIMAGE".into(), font_size: 14.0,
+                color: [0, 0, 0, 255], font_family: None, bold: false, italic: false,
+            },
+        ],
         &fx,
         None,
     )
@@ -139,6 +145,11 @@ fn redact_blacks_out_image_pixels_for_real() {
     // Redact NỬA TRÁI của ảnh.
     let area = Rect { left: 300.0, bottom: 500.0, right: 350.0, top: 580.0 };
     redact_areas(&pdf, &fx, 0, &[area], &out, None).expect("redact ảnh");
+
+    let objects = ff_engine::list_objects(&pdf, &out, 0, None).expect("objects after redact");
+    let image_index = objects.iter().position(|o| o.kind == ff_engine::ObjectKind::Image && (o.rect.left - 300.0).abs() < 1.0).expect("image");
+    let text_index = objects.iter().position(|o| o.text.as_deref().is_some_and(|s| s.contains("AFTERIMAGE"))).expect("later text");
+    assert!(image_index < text_index, "redaction changed image layer order");
 
     // Đọc lại raw image từ file kết quả — kiểm content thật, không phải hình vẽ đè.
     let document = pdf.load_pdf_from_file(&out, None).expect("mở out");

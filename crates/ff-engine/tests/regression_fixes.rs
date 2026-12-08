@@ -232,6 +232,10 @@ fn redaction_does_not_erase_neighbouring_lines() {
     assert!(!text.contains("ABC-1234-XYZ"), "{text}");
     assert!(text.contains("john.doe@example.com"), "dòng trên bị xoá oan: {text}");
     assert!(text.contains("Xin chao the gioi"), "dòng dưới bị xoá oan: {text}");
+    let top = text.find("Contact:").expect("dòng trên");
+    let middle = text.find("ID:").expect("phần còn lại của dòng giữa");
+    let bottom = text.find("Xin chao the gioi").expect("dòng dưới");
+    assert!(top < middle && middle < bottom, "redaction đổi thứ tự lớp chữ: {text:?}");
 }
 
 #[test]

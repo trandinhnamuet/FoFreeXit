@@ -64,7 +64,14 @@ jobs:
           Invoke-WebRequest "https://github.com/tesseract-ocr/tessdata_fast/raw/main/vie.traineddata" -OutFile "$tessdata\vie.traineddata"
           echo "FOFREEXIT_TESSERACT_PATH=C:\Program Files\Tesseract-OCR\tesseract.exe" >> $env:GITHUB_ENV
 
-      # Máy dev không có Rust — CI là nơi duy nhất chạy test engine.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run frontend race tests
+        run: node --test app/tests/*.test.mjs
+
+      # CI chạy đủ test engine, kể cả OCR cần Tesseract.
       # Fail test = fail build, không publish bản hỏng.
       # --test-threads=1: PDFium serialize qua 1 mutex toàn cục; 1 test panic
       # khi đang giữ lock sẽ poison mutex làm mọi test song song chết oan.
