@@ -294,6 +294,10 @@ async function loadDocument(path) {
     state.hitIdx = -1;
     state.current = 0;
     state.annotSpecs = [];
+    // Chú thích có sẵn mang id theo VỊ TRÍ ("x:<trang>:<chỉ số>") nên id cũ vẫn
+    // khớp một chú thích THẬT của tài liệu mới: không xoá thì tài liệu vừa mở
+    // hiện sẵn một vùng chọn và phím Delete xoá nhầm chú thích của nó.
+    state.selectedId = null;
     state.undoStack = [];
     state.redoStack = [];
     state.redactMarks = [];
@@ -304,6 +308,12 @@ async function loadDocument(path) {
     updateAnnotCount();
     if (window.AnnotExt) AnnotExt.onDocLoaded(); // đọc chú thích có sẵn trong file
     buildComments();
+    // Hộp thoại mở cho tài liệu TRƯỚC (Thuộc tính, Đính kèm…) chỉ còn dữ liệu
+    // cũ và nút Lưu của nó tự im lặng bỏ qua → đóng hẳn thay vì để treo trên
+    // tài liệu mới. Hộp thoại mở TRONG chính lượt nạp này (hỏi mật khẩu) có
+    // cùng docSeq nên không bị đụng tới.
+    if (!$("modalOverlay").classList.contains("hidden") &&
+        Number($("modalOverlay").dataset.docSeq) !== seq) closeModal();
     $("searchBox").value = "";
     $("searchCount").textContent = "—";
 
@@ -2030,9 +2040,30 @@ async function copyCurrentPage() {
 
 // ---------- Phase 3: Tổ chức trang ----------
 
+// Hộp thoại đang mở bị đóng (Esc / bấm nền / nút Đóng) HOẶC bị một hộp thoại
+// khác thay thế → chạy callback đã đăng ký. Nhờ vậy hộp thoại trả Promise
+// (confirmModal…) luôn kết thúc, không để lời gọi `await` treo vĩnh viễn.
+let modalDismiss = null;
+let modalOpener = null; // phần tử có focus trước khi hộp thoại mở
+function onModalDismiss(fn) { modalDismiss = fn; }
+function flushModalDismiss() {
+  const fn = modalDismiss;
+  modalDismiss = null;
+  if (fn) { try { fn(); } catch (e) { console.error(e); } }
+}
 function openModal(title, bodyHtml) {
+  flushModalDismiss(); // hộp thoại cũ (nếu có) coi như bị huỷ
+  // Nút/ô đang có focus lúc MỞ hộp thoại đầu tiên: đóng xong trả focus về đó
+  // (hộp thoại thứ 2 đè lên hộp thoại thứ 1 thì vẫn giữ nút gốc).
+  if ($("modalOverlay").classList.contains("hidden")) {
+    const a = document.activeElement;
+    modalOpener = a && a !== document.body ? a : null;
+  }
   $("modalBox").innerHTML = `<h3>${title}</h3>${bodyHtml}`;
   applyIcons($("modalBox"));
+  // Hộp thoại thuộc về TÀI LIỆU nào: mở tài liệu khác → nội dung trong hộp
+  // thoại đã cũ, loadDocument đóng nó đi (xem loadDocument).
+  $("modalOverlay").dataset.docSeq = String(documentLoadSeq);
   $("modalOverlay").classList.remove("hidden");
   // Focus vào ô nhập đầu tiên (hoặc nút chính) để dùng bàn phím ngay.
   setTimeout(() => {
@@ -2044,6 +2075,14 @@ function openModal(title, bodyHtml) {
 function closeModal() {
   $("modalOverlay").classList.add("hidden");
   $("modalBox").innerHTML = "";
+  // Trả focus về nơi đã mở hộp thoại; nếu nút đó không còn (tài liệu vừa đổi,
+  // panel vừa dựng lại) thì thôi — tránh focus vào phần tử đã rời khỏi DOM.
+  const opener = modalOpener;
+  modalOpener = null;
+  if (opener && opener.isConnected && !opener.disabled && typeof opener.focus === "function") {
+    try { opener.focus(); } catch (_) {}
+  }
+  flushModalDismiss();
 }
 
 /// Hộp xác nhận chuyên nghiệp thay cho confirm() của trình duyệt.
@@ -2054,7 +2093,10 @@ function confirmModal(title, message, okLabel) {
       <p>${escapeHtml(message)}</p>
       <div class="foot"><button id="cfmCancel">${t("common.cancel")}</button><button id="cfmOk" class="primary">${escapeHtml(okLabel || t("common.ok"))}</button></div>
     `);
-    const done = (v) => { closeModal(); resolve(v); };
+    const done = (v) => { modalDismiss = null; closeModal(); resolve(v); };
+    // Esc / bấm nền / hộp thoại khác đè lên = Huỷ (trước đây Promise treo mãi
+    // → thao tác đang chờ nó im lặng không bao giờ chạy tiếp).
+    onModalDismiss(() => resolve(false));
     box.querySelector("#cfmCancel").addEventListener("click", () => done(false));
     box.querySelector("#cfmOk").addEventListener("click", () => done(true));
     setTimeout(() => box.querySelector("#cfmOk").focus(), 0);
@@ -2667,6 +2709,7 @@ function enterEditMode(pageIndex) {
   $("sidebar").classList.add("hidden");
   $("editModeBtn").classList.add("active");
   setTool(null);
+  updateEditUndoButtons(); // stack sửa rỗng → 2 nút chung phải tối ngay, không đợi loadEditPage
   resetDocFonts(); // font nhúng nạp theo phiên sửa (subset mỗi file khác nhau)
   buildEditColumn();
   // Đứng ngay tại trang vào sửa (không smooth — vừa mở chế độ, chưa có ngữ cảnh cuộn).
@@ -2686,6 +2729,12 @@ function cleanupEditTemps() {
 function exitEditMode() {
   cleanupEditTemps();
   state.editMode = false;
+  // Stack sửa nội dung trỏ tới các file tạm VỪA bị xoá ở trên → bỏ luôn, và
+  // trả 2 nút Hoàn tác/Làm lại (dùng chung) về stack chú thích/tổ chức trang.
+  // Thiếu bước này: sau khi hoàn tác hết trong chế độ Sửa rồi thoát ra, nút
+  // Hoàn tác vẫn TỐI dù còn chú thích chưa hoàn tác (và ngược lại).
+  state.editUndo = [];
+  state.editRedo = [];
   $("annobar").classList.remove("hidden");
   $("editBar").classList.add("hidden");
   $("viewport").classList.remove("hidden");
@@ -2693,6 +2742,7 @@ function exitEditMode() {
   $("sidebar").classList.remove("hidden");
   $("editModeBtn").classList.remove("active");
   $("editOverlay").innerHTML = "";
+  updateUndoRedoButtons();
 }
 function toggleEditMode() {
   if (state.editMode) exitEditMode();
@@ -4897,6 +4947,10 @@ window.addEventListener("keydown", (e) => {
     finishEditing(); closeNotePopup(); closeColorPopover(); deselectAnnot(); setTool(null);
     return;
   }
+  // Hộp thoại đang mở: mọi phím tắt còn lại thuộc về hộp thoại. Không được
+  // tác động lên tài liệu PHÍA SAU (Ctrl+Z hoàn tác, Delete xoá chú thích đang
+  // chọn, Home/End/PageUp/PageDown nhảy trang, Ctrl+F cướp focus về ô Tìm).
+  if (!$("modalOverlay").classList.contains("hidden")) return;
   // Ctrl+B / Ctrl+I trong ô sửa: format phần bôi đen (chuẩn Word).
   if (e.ctrlKey && !e.altKey && state.editMode && (e.key === "b" || e.key === "B")) {
     if (toggleInlineFormat("bold")) { e.preventDefault(); return; }

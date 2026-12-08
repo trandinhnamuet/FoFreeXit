@@ -30,9 +30,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const p = (...a) => path.join(OUT, ...a);
 
 const results = [];
+const CI = !!process.env.GITHUB_ACTIONS;
 function rec(name, ok, detail = "") {
   results.push({ name, ok, detail });
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
+  // Trên CI, log chỉ xem được khi đã đăng nhập → phát thêm chú thích để kết quả
+  // hiện ngay trên trang build và đọc được qua API.
+  if (CI && !ok) {
+    const clean = (s) => String(s).replace(/\s+/g, " ").slice(0, 400);
+    console.log(`::error title=E2E: ${clean(name)}::${clean(detail)}`);
+  }
 }
 function qpdfClean(f) {
   if (!fs.existsSync(f)) return "thiếu tệp";
