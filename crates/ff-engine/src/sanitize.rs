@@ -110,9 +110,12 @@ fn subtype(d: &Dictionary) -> Vec<u8> {
 // ---------------------------------------------------------------- examine
 
 /// Đếm những gì có trong tài liệu (không sửa file).
+///
+/// Tài liệu có mật khẩu MỞ thì báo lỗi thay vì đếm trên bản mã (xem
+/// [`crate::pdfobj::load_readable`]); tệp chỉ có mật khẩu chủ vẫn đếm được.
 pub fn examine_document(input: &Path) -> Result<SanitizeReport, EngineError> {
     let raw = std::fs::read(input)?;
-    let mut doc = pdfobj::load(input)?;
+    let mut doc = pdfobj::load_readable(input)?;
     let mut r = run(&mut doc, &SanitizeOptions::default(), true)?;
     r.previous_versions = count_incremental_updates(&raw);
     let reachable = doc.traverse_objects(|_| {}).into_iter().collect::<BTreeSet<_>>();
@@ -121,15 +124,18 @@ pub fn examine_document(input: &Path) -> Result<SanitizeReport, EngineError> {
 }
 
 /// Xoá các hạng mục được chọn, ghi `output`. Trả số đã xoá theo hạng mục.
+///
+/// Tệp chỉ có mật khẩu chủ: `output` GIỮ NGUYÊN lớp mã hoá của bản gốc
+/// (xem [`crate::pdfobj::open_for_write`]). Tệp có mật khẩu MỞ thì báo lỗi.
 pub fn sanitize_document(input: &Path, output: &Path, opts: &SanitizeOptions) -> Result<SanitizeReport, EngineError> {
     let raw = std::fs::read(input)?;
-    let mut doc = pdfobj::load(input)?;
+    let (mut doc, w) = pdfobj::open_for_write(input)?;
     let mut r = run(&mut doc, opts, false)?;
     r.previous_versions = count_incremental_updates(&raw);
     r.unreferenced = doc.prune_objects().len();
     // Bỏ phiên bản PDF 2.0 AF… đã xử lý; lưu nén lại các stream mới.
     doc.compress();
-    pdfobj::save(&mut doc, output)?;
+    w.save(&mut doc, output)?;
     Ok(r)
 }
 
@@ -1117,7 +1123,7 @@ pub(crate) fn scrub_references(doc: &mut Document, removed: &BTreeSet<ObjectId>)
 
 /// Tiện ích cho test/UI: đếm nhanh annotation theo subtype.
 pub fn annotation_subtypes(input: &Path) -> Result<BTreeMap<String, usize>, EngineError> {
-    let doc = pdfobj::load(input)?;
+    let doc = pdfobj::load_readable(input)?;
     let mut m = BTreeMap::new();
     for pid in pdfobj::page_ids(&doc) {
         for (_, d) in pdfobj::page_annots(&doc, pid) {

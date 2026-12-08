@@ -10,7 +10,8 @@ use std::path::Path;
 use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
 
 use crate::bookmarks::{
-    load_doc, lopdf_err, make_dest, page_index_map, resolve_action, resolve_dest, write_outline_doc,
+    load_doc_readable, lopdf_err, make_dest, page_index_map, resolve_action, resolve_dest,
+    write_outline_doc,
     Bookmark,
 };
 use crate::text::Rect;
@@ -161,7 +162,7 @@ fn annots_of(doc: &Document, page: ObjectId) -> Vec<Object> {
 
 /// Liệt kê mọi liên kết của tài liệu (mọi trang), theo thứ tự trang.
 pub fn list_links(input: &Path) -> Result<Vec<LinkInfo>, EngineError> {
-    let doc = load_doc(input)?;
+    let doc = load_doc_readable(input)?;
     Ok(list_links_doc(&doc))
 }
 
@@ -222,13 +223,12 @@ pub fn save_outline_and_links(
     remove: &[String],
     add: &[NewLink],
 ) -> Result<(), EngineError> {
-    let mut doc = load_doc(input)?;
+    let (mut doc, w) = crate::pdfobj::open_for_write(input)?;
     apply_link_edits(&mut doc, remove, add)?;
     if let Some(t) = tree {
         write_outline_doc(&mut doc, t)?;
     }
-    crate::pdfobj::sync_max_id(&mut doc);
-    doc.save(output).map_err(|e| lopdf_err("lưu PDF", e))?;
+    w.save(&mut doc, output)?;
     Ok(())
 }
 

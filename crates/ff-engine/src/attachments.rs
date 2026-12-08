@@ -72,7 +72,7 @@ fn key_string(k: &[u8]) -> String {
 
 /// Liệt kê đính kèm cấp tài liệu + FileAttachment annot.
 pub fn list_attachments(input: &Path) -> Result<Vec<Attachment>, EngineError> {
-    let doc = pdfobj::load(input)?;
+    let doc = pdfobj::load_readable(input)?;
     Ok(list_in(&doc))
 }
 
@@ -138,7 +138,7 @@ fn attachment_bytes(doc: &Document, key: &str) -> Option<Vec<u8>> {
 
 /// Trích tệp đính kèm `key` ra `output`.
 pub fn extract_attachment(input: &Path, key: &str, output: &Path) -> Result<(), EngineError> {
-    let doc = pdfobj::load(input)?;
+    let doc = pdfobj::load_readable(input)?;
     let bytes = attachment_bytes(&doc, key)
         .ok_or_else(|| EngineError::Pdfium(format!("không tìm thấy tệp đính kèm \"{key}\"")))?;
     std::fs::write(output, bytes)?;
@@ -216,7 +216,7 @@ fn guess_mime(name: &str) -> Option<&'static str> {
 /// sắp theo khoá (thứ tự byte như chuẩn yêu cầu). Trùng tên khi thêm → thêm
 /// hậu tố " (2)", " (3)"…
 pub fn apply_attachment_ops(input: &Path, ops: &[AttachmentOp], output: &Path) -> Result<Vec<Attachment>, EngineError> {
-    let mut doc = pdfobj::load(input)?;
+    let (mut doc, w) = pdfobj::open_for_write(input)?;
     let mut entries: Vec<(String, Object)> = embedded_tree(&doc).into_iter().map(|(k, v)| (key_string(&k), v)).collect();
     for op in ops {
         match op {
@@ -311,7 +311,7 @@ pub fn apply_attachment_ops(input: &Path, ops: &[AttachmentOp], output: &Path) -
         }
     }
     doc.prune_objects();
-    pdfobj::save(&mut doc, output)?;
+    w.save(&mut doc, output)?;
     Ok(list_in(&doc))
 }
 

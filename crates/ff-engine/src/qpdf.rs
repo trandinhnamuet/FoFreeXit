@@ -68,6 +68,11 @@ fn path_arg(p: &Path) -> String {
 }
 
 fn run_qpdf(args: &[&str]) -> Result<(), EngineError> {
+    run_qpdf_stdout(args).map(|_| ())
+}
+
+/// Như [`run_qpdf`] nhưng trả cả stdout (dùng khi ghi kết quả ra `-`).
+fn run_qpdf_stdout(args: &[&str]) -> Result<Vec<u8>, EngineError> {
     let qpdf = find_qpdf()?;
     let output = Command::new(&qpdf)
         .args(args)
@@ -76,7 +81,7 @@ fn run_qpdf(args: &[&str]) -> Result<(), EngineError> {
 
     // 0 = OK, 3 = OK nhưng có cảnh báo (vd đã tự sửa xref hỏng). Khác đi = lỗi thật.
     match output.status.code() {
-        Some(0) | Some(3) => Ok(()),
+        Some(0) | Some(3) => Ok(output.stdout),
         _ => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             // Sai mật khẩu → câu rõ ràng (giữ "invalid password" để UI nhận diện).
@@ -200,6 +205,43 @@ pub fn encrypt_with_password_perms(
         &i,
         &o,
     ])
+}
+
+/// Giải mã `input` (mở bằng `password`) và trả về BYTES của bản không mã hoá
+/// — KHÔNG ghi bản giải mã ra đĩa. Dùng khi engine chỉ cần đọc nội dung của
+/// một tài liệu chỉ có mật khẩu chủ sở hữu: bản rõ chỉ tồn tại trong bộ nhớ
+/// tiến trình, không để lại tệp tạm cho người/tiến trình khác đọc được.
+pub fn decrypt_to_memory(input: &Path, password: &str) -> Result<Vec<u8>, EngineError> {
+    let i = path_arg(input);
+    let pw = format!("--password={password}");
+    run_qpdf_stdout(&[&pw, "--decrypt", "--", &i, "-"])
+}
+
+/// Áp lại NGUYÊN VẸN lớp mã hoá của `source` lên `file` (ghi đè tại chỗ):
+/// cùng thuật toán (AES-256/AES-128/RC4), cùng cờ quyền `/P`, cùng mật khẩu
+/// người dùng VÀ chủ sở hữu — mà KHÔNG cần biết mật khẩu, vì qpdf chép thẳng
+/// từ điển `/Encrypt` của `source`.
+///
+/// Dùng sau khi lopdf ghi ra bản KHÔNG mã hoá của một tài liệu chỉ có mật
+/// khẩu chủ sở hữu (lopdf tự mở bằng mật khẩu rỗng và gỡ `/Encrypt`), để kết
+/// quả giữ đúng lớp bảo vệ của bản gốc thay vì bị tháo sạch.
+///
+/// `source` phải mở được bằng mật khẩu rỗng; tệp có mật khẩu MỞ tài liệu sẽ
+/// làm qpdf báo "invalid password" (và luồng gọi phải chặn từ trước).
+pub fn copy_encryption(source: &Path, file: &Path) -> Result<(), EngineError> {
+    let mut tmp = file.as_os_str().to_os_string();
+    tmp.push(".ffenc.tmp");
+    let tmp = PathBuf::from(tmp);
+    let arg = format!("--copy-encryption={}", path_arg(source));
+    let i = path_arg(file);
+    let o = path_arg(&tmp);
+    let r = run_qpdf(&[&arg, "--", &i, &o]).and_then(|_| {
+        std::fs::rename(&tmp, file).map_err(|e| EngineError::Pdfium(format!("thay tệp đã mã hoá lại: {e}")))
+    });
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 /// Lưu tối ưu: nén object stream + dọn object không còn tham chiếu (rác sau

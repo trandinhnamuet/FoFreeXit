@@ -68,7 +68,7 @@ impl Node {
 }
 
 fn collect(input: &Path) -> Result<Vec<(String, FieldKind, Vec<String>)>, EngineError> {
-    let doc = crate::pdfobj::load(input)?;
+    let doc = crate::pdfobj::load_readable(input)?;
     Ok(formx::field_values(&doc))
 }
 

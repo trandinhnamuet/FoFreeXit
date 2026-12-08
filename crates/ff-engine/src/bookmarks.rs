@@ -49,16 +49,23 @@ pub(crate) fn lopdf_err(what: &str, e: impl std::fmt::Display) -> EngineError {
     EngineError::Pdfium(format!("{what}: {e}"))
 }
 
+/// Mở tài liệu để GHI bằng lopdf (bookmark/liên kết/tách tệp).
+///
+/// File có xref/trailer lệch (lopdf khắt khe, PDFium/Acrobat tự sửa) → chuẩn
+/// hoá qua QPDF rồi đọc lại, để bảng Bookmark không báo lỗi.
+///
+/// `is_encrypted()` một mình KHÔNG đủ: với tệp chỉ có mật khẩu CHỦ (RC4-128,
+/// AES-128…) lopdf tự giải mã bằng mật khẩu rỗng và GỠ `/Encrypt` ngay khi
+/// nạp, nên cờ này về `false` và bản ghi ra là bản KHÔNG mã hoá. Dùng
+/// [`crate::pdfobj::load_for_write`] để bắt cả hai trường hợp.
 pub(crate) fn load_doc(input: &Path) -> Result<Document, EngineError> {
-    // File có xref/trailer lệch (lopdf khắt khe, PDFium/Acrobat tự sửa) →
-    // chuẩn hoá qua QPDF rồi đọc lại, để bảng Bookmark không báo lỗi.
-    let doc = crate::pdfobj::load(input)?;
-    if doc.is_encrypted() {
-        return Err(EngineError::Pdfium(
-            "tài liệu đang mã hoá — hãy gỡ mật khẩu trước khi sửa bookmark/liên kết".into(),
-        ));
-    }
-    Ok(doc)
+    crate::pdfobj::load_for_write(input)
+}
+
+/// Như [`load_doc`] nhưng chỉ để ĐỌC: tệp chỉ có mật khẩu chủ vẫn đọc được
+/// (người dùng mở xem được tệp đó mà không cần mật khẩu).
+pub(crate) fn load_doc_readable(input: &Path) -> Result<Document, EngineError> {
+    crate::pdfobj::load_readable(input)
 }
 
 /// ObjectId trang → index 0-based.
@@ -258,7 +265,7 @@ pub(crate) fn resolve_action(
 
 /// Đọc toàn bộ cây bookmark của `input`.
 pub fn get_outline(input: &Path) -> Result<Vec<Bookmark>, EngineError> {
-    let doc = load_doc(input)?;
+    let doc = load_doc_readable(input)?;
     Ok(read_outline_doc(&doc))
 }
 
@@ -337,10 +344,9 @@ fn read_item(doc: &Document, pages: &HashMap<ObjectId, u32>, d: &Dictionary, see
 /// Ghi `tree` làm TOÀN BỘ outline mới của `input` → `output` (cây rỗng = xoá
 /// outline). Object outline cũ bị gỡ khỏi file. `output` có thể trùng `input`.
 pub fn set_outline(input: &Path, output: &Path, tree: &[Bookmark]) -> Result<(), EngineError> {
-    let mut doc = load_doc(input)?;
+    let (mut doc, w) = crate::pdfobj::open_for_write(input)?;
     write_outline_doc(&mut doc, tree)?;
-    crate::pdfobj::sync_max_id(&mut doc);
-    doc.save(output).map_err(|e| lopdf_err("lưu PDF", e))?;
+    w.save(&mut doc, output)?;
     Ok(())
 }
 

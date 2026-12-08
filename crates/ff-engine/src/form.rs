@@ -304,7 +304,7 @@ pub(crate) fn effective_ft(doc: &Document, dict: &Dictionary) -> Option<Vec<u8>>
 
 /// Liệt kê mọi field của form.
 pub fn list_form_fields(input: &Path) -> Result<Vec<FormField>, EngineError> {
-    let doc = crate::pdfobj::load(input)?;
+    let doc = crate::pdfobj::load_readable(input)?;
     let wmap = widget_page_map(&doc);
     let mut out = Vec::new();
     for (id, name, mut dict) in collect_fields(&doc) {

@@ -105,7 +105,25 @@ pub fn read_properties(
     let doc = pdfobj::load(input)?;
     let orig = original.unwrap_or(input);
     let file_size = std::fs::metadata(orig).map(|m| m.len()).unwrap_or(0);
-    let xmp = xmp_text(&doc);
+    // Tài liệu còn khoá: /Info và XMP là BẢN MÃ. Giải nhầm bằng PDFDocEncoding
+    // thì ra chuỗi rác ("´§X\u{1d}™ıb=*…") và bảng Thuộc tính hiển thị rác đó
+    // như là Tiêu đề/Tác giả thật. Bỏ trống phần chữ, vẫn báo đủ số trang,
+    // khổ giấy, phiên bản và THÔNG TIN BẢO MẬT (chính là thứ cần xem nhất ở
+    // một tệp có mật khẩu). Hộp thoại Thuộc tính vì vậy vẫn mở được.
+    //
+    // Chỉ có mật khẩu CHỦ (mở xem không cần mật khẩu) thì KHÔNG coi là khoá:
+    // `load_readable` nhờ qpdf giải ra để Tiêu đề/Tác giả hiện đúng, kể cả
+    // AES-256 mà lopdf không tự giải được. Chỉ khi cả qpdf cũng không mở nổi
+    // (đúng là có mật khẩu mở tài liệu) mới bỏ trống.
+    let (doc, locked) = if pdfobj::protection(&doc) == pdfobj::Protection::Locked {
+        match pdfobj::load_readable(input) {
+            Ok(d) => (d, false),
+            Err(_) => (doc, true),
+        }
+    } else {
+        (doc, false)
+    };
+    let xmp = if locked { None } else { xmp_text(&doc) };
     let xmp_field = |f: fn(&str) -> Option<String>| xmp.as_deref().and_then(f).unwrap_or_default();
     let or_xmp = |v: String, f: fn(&str) -> Option<String>| if v.is_empty() { xmp_field(f) } else { v };
     let pages = pdfobj::page_ids(&doc);
@@ -124,17 +142,19 @@ pub fn read_properties(
                 && c.has(b"StructTreeRoot")
         })
         .unwrap_or(false);
-    let lang = cat.and_then(|c| dict_text(&doc, c, b"Lang")).unwrap_or_default();
+    let lang = if locked { String::new() } else { cat.and_then(|c| dict_text(&doc, c, b"Lang")).unwrap_or_default() };
+    // Chuỗi trong /Info chỉ đọc được khi tài liệu KHÔNG còn khoá.
+    let info = |key: &[u8]| if locked { String::new() } else { info_text(&doc, key) };
     Ok(DocProperties {
-        title: or_xmp(info_text(&doc, b"Title"), |x| xmp_alt(x, "dc:title")),
-        author: or_xmp(info_text(&doc, b"Author"), |x| xmp_seq(x, "dc:creator")),
-        subject: or_xmp(info_text(&doc, b"Subject"), |x| xmp_alt(x, "dc:description")),
-        keywords: or_xmp(info_text(&doc, b"Keywords"), |x| xmp_simple(x, "pdf:Keywords")),
-        creator: or_xmp(info_text(&doc, b"Creator"), |x| xmp_simple(x, "xmp:CreatorTool")),
-        producer: or_xmp(info_text(&doc, b"Producer"), |x| xmp_simple(x, "pdf:Producer")),
-        creation_date: pdfobj::pdf_date_to_iso(&info_text(&doc, b"CreationDate"))
+        title: or_xmp(info(b"Title"), |x| xmp_alt(x, "dc:title")),
+        author: or_xmp(info(b"Author"), |x| xmp_seq(x, "dc:creator")),
+        subject: or_xmp(info(b"Subject"), |x| xmp_alt(x, "dc:description")),
+        keywords: or_xmp(info(b"Keywords"), |x| xmp_simple(x, "pdf:Keywords")),
+        creator: or_xmp(info(b"Creator"), |x| xmp_simple(x, "xmp:CreatorTool")),
+        producer: or_xmp(info(b"Producer"), |x| xmp_simple(x, "pdf:Producer")),
+        creation_date: pdfobj::pdf_date_to_iso(&info(b"CreationDate"))
             .or_else(|| xmp.as_deref().and_then(|x| xmp_simple(x, "xmp:CreateDate"))),
-        mod_date: pdfobj::pdf_date_to_iso(&info_text(&doc, b"ModDate"))
+        mod_date: pdfobj::pdf_date_to_iso(&info(b"ModDate"))
             .or_else(|| xmp.as_deref().and_then(|x| xmp_simple(x, "xmp:ModifyDate"))),
         pdf_version: cat
             .and_then(|c| name_of(&doc, c, b"Version"))
@@ -145,7 +165,8 @@ pub fn read_properties(
         page_height: h,
         file_size,
         tagged,
-        has_xmp: xmp.is_some(),
+        // Tài liệu còn khoá: không giải được XMP, nhưng vẫn thấy /Metadata ở catalog.
+        has_xmp: xmp.is_some() || (locked && cat.map(|c| c.has(b"Metadata")).unwrap_or(false)),
         lang,
         security: security_info(pdfium, orig),
         fonts: list_fonts(&doc),
@@ -181,7 +202,14 @@ fn security_info(pdfium: Option<&pdfium_render::prelude::Pdfium>, orig: &Path) -
         Some(_) => (None, true), // lopdf đã giải bằng mật khẩu rỗng (Encrypt bị gỡ khỏi trailer)
         None => (None, false),
     };
-    let mut s = SecurityInfo { method: "Standard".into(), has_user_password: !decrypted_ok, ..Default::default() };
+    // "Có mật khẩu MỞ tài liệu" = trình xem KHÔNG mở nổi khi không có mật khẩu.
+    // KHÔNG được suy ra từ "lopdf giải được bằng mật khẩu rỗng": lopdf 0.36
+    // không xác thực được mật khẩu rỗng của AES-256 (R=6), nên mọi tệp AES-256
+    // chỉ-có-mật-khẩu-chủ (ai cũng mở được) bị báo nhầm là "có mật khẩu mở".
+    // PDFium chính là bộ mở tệp của ứng dụng → hỏi thẳng nó.
+    let opens_without_password = pdfium.map(|p| p.load_pdf_from_byte_slice(&raw, None).is_ok());
+    let has_user_password = opens_without_password.map(|ok| !ok).unwrap_or(!decrypted_ok);
+    let mut s = SecurityInfo { method: "Standard".into(), has_user_password, ..Default::default() };
     let p: i64 = match &enc {
         Some(e) => {
             let v = e.get(b"V").ok().and_then(|o| o.as_i64().ok()).unwrap_or(0);
@@ -202,7 +230,24 @@ fn security_info(pdfium: Option<&pdfium_render::prelude::Pdfium>, orig: &Path) -
             e.get(b"P").ok().and_then(|o| o.as_i64().ok()).unwrap_or(-1)
         }
         None => {
-            // Chỉ có mật khẩu chủ (mở được không cần mật khẩu): hỏi PDFium quyền.
+            // lopdf mở được bằng mật khẩu rỗng → nó GIỮ tham số mã hoá trong
+            // `encryption_state` dù đã gỡ /Encrypt khỏi trailer. Lấy V/R/độ dài
+            // khoá/CFM và P CHÍNH XÁC từ đó, thay vì đoán kiểu mã hoá qua số
+            // revision của PDFium ("AES / RC4 128-bit" mập mờ).
+            if let Some(st) = doc.as_ref().and_then(|d| d.encryption_state.as_ref()) {
+                let cfm = st.crypt_filters().get(st.default_stream_filter()).map(|f| f.method().to_vec());
+                // lopdf trả độ dài khoá theo BIT (giá trị /Length, vd 128);
+                // phòng bản trả theo byte thì quy đổi.
+                let len = st.key_length().map(|k| if k <= 64 { k * 8 } else { k }).unwrap_or(40);
+                s.method = match (st.version(), cfm.as_deref()) {
+                    (5, _) | (_, Some(b"AESV3")) => "AES 256-bit".into(),
+                    (_, Some(b"AESV2")) => "AES 128-bit".into(),
+                    (0, _) => "RC4 40-bit".into(),
+                    _ => format!("RC4 {len}-bit"),
+                };
+                return Some(finish_perms(s, st.permissions().p_value() as i64));
+            }
+            // Không có encryption_state (lopdf không đọc nổi): hỏi PDFium quyền.
             let doc = pdfium.and_then(|p| p.load_pdf_from_byte_slice(&raw, None).ok());
             let Some(d) = doc else { return Some(s) };
             let perm = d.permissions();
@@ -227,6 +272,11 @@ fn security_info(pdfium: Option<&pdfium_render::prelude::Pdfium>, orig: &Path) -
             return Some(s);
         }
     };
+    Some(finish_perms(s, p))
+}
+
+/// Giải cờ quyền từ giá trị `/P` (bit 1-based theo bảng 22 của PDF 32000-1).
+fn finish_perms(mut s: SecurityInfo, p: i64) -> SecurityInfo {
     let bit = |n: u32| (p >> (n - 1)) & 1 == 1;
     s.allow_print = bit(3);
     s.allow_modify = bit(4);
@@ -236,7 +286,18 @@ fn security_info(pdfium: Option<&pdfium_render::prelude::Pdfium>, orig: &Path) -
     s.allow_accessibility = bit(10) || bit(5);
     s.allow_assemble = bit(11) || bit(4);
     s.allow_print_high = bit(12) && bit(3);
-    Some(s)
+    s
+}
+
+/// Thông tin bảo mật của một tệp PDF (phương thức mã hoá + quyền chủ tài liệu
+/// cho phép), hoặc `None` nếu tệp không mã hoá.
+///
+/// Dành cho các luồng cần TÔN TRỌNG / báo đúng quyền trước khi thao tác —
+/// vd không âm thầm trích xuất chữ khỏi tài liệu cấm sao chép
+/// (`allow_copy == false`), không sửa tài liệu cấm chỉnh sửa
+/// (`allow_modify == false`). Đọc được cả tệp đang khoá.
+pub fn read_security(pdfium: Option<&pdfium_render::prelude::Pdfium>, input: &Path) -> Option<SecurityInfo> {
+    security_info(pdfium, input)
 }
 
 // ---------------------------------------------------------------- fonts
@@ -501,7 +562,7 @@ fn write_view(doc: &mut Document, v: &InitialView) -> Result<(), EngineError> {
 
 /// Ghi thuộc tính ra tệp mới.
 pub fn write_properties(input: &Path, output: &Path, upd: &DocPropsUpdate) -> Result<(), EngineError> {
-    let mut doc = pdfobj::load(input)?;
+    let (mut doc, w) = pdfobj::open_for_write(input)?;
     set_info_and_xmp(&mut doc, upd)?;
     if let Some(lang) = &upd.lang {
         let c = doc.catalog_mut().map_err(pdfobj::lerr("catalog"))?;
@@ -514,7 +575,7 @@ pub fn write_properties(input: &Path, output: &Path, upd: &DocPropsUpdate) -> Re
     if let Some(v) = &upd.view {
         write_view(&mut doc, v)?;
     }
-    pdfobj::save(&mut doc, output)
+    w.save(&mut doc, output)
 }
 
 /// Ghi Title/Author/Subject/Keywords vào /Info (tạo nếu thiếu) + đồng bộ XMP
@@ -726,7 +787,7 @@ fn update_xmp(xml: &str, upd: &DocPropsUpdate) -> String {
 
 /// Đọc nhanh XMP (cho test): (title, author, subject, keywords).
 pub fn read_xmp_fields(input: &Path) -> Result<Option<(String, String, String, String)>, EngineError> {
-    let doc = pdfobj::load(input)?;
+    let doc = pdfobj::load_readable(input)?;
     Ok(xmp_text(&doc).map(|x| {
         (
             xmp_alt(&x, "dc:title").unwrap_or_default(),

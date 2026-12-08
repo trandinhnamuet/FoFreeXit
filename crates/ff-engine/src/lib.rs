@@ -73,8 +73,8 @@ pub use organize::{
     split_by_page_count, PagePlanEntry, PageSource,
 };
 pub use qpdf::{
-    decrypt_remove_password, encrypt_with_password, encrypt_with_password_perms, ensure_openable,
-    find_qpdf, optimize_save, repair, Permissions,
+    copy_encryption, decrypt_remove_password, decrypt_to_memory, encrypt_with_password,
+    encrypt_with_password_perms, ensure_openable, find_qpdf, optimize_save, repair, Permissions,
 };
 pub use convert::{
     export_docx, export_docx_pages, export_images, export_text, find_soffice, office_to_pdf,
@@ -104,7 +104,8 @@ pub use attachments::{
     apply_attachment_ops, extract_attachment, is_risky_file_name, list_attachments, Attachment, AttachmentOp,
 };
 pub use docprops::{
-    read_properties, write_properties, DocProperties, DocPropsUpdate, FontInfo, InitialView, SecurityInfo,
+    read_properties, read_security, write_properties, DocProperties, DocPropsUpdate, FontInfo, InitialView,
+    SecurityInfo,
 };
 pub use a11y::{
     check_accessibility, fix_accessibility, list_figures, set_alt_texts, A11yCheck, A11yFixes, CheckStatus, FigureInfo,

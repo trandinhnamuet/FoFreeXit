@@ -10,10 +10,12 @@ use crate::EngineError;
 /// Xoá metadata nhận dạng khỏi file (Phase 5 — riêng tư): /Info trong trailer
 /// (Author/Producer/CreationDate…) và stream XMP `/Metadata` trong catalog —
 /// xoá cả THAM CHIẾU lẫn OBJECT đích để nội dung không còn nằm trong file.
-/// Thao tác tầng PDF object qua lopdf; file mã hoá cần gỡ mật khẩu trước.
+/// Thao tác tầng PDF object qua lopdf. Tệp chỉ có mật khẩu chủ sở hữu vẫn xử
+/// lý được và GIỮ NGUYÊN lớp mã hoá (xem [`crate::pdfobj::open_for_write`]);
+/// tệp có mật khẩu mở tài liệu thì báo lỗi, phải gỡ mật khẩu trước.
 pub fn strip_metadata(input: &Path, output: &Path) -> Result<(), EngineError> {
-    // pdfobj::load: xref/trailer lệch → chuẩn hoá qua qpdf rồi mở lại.
-    let mut doc = crate::pdfobj::load(input)?;
+    // open_for_write: xref/trailer lệch → chuẩn hoá qua qpdf rồi mở lại.
+    let (mut doc, w) = crate::pdfobj::open_for_write(input)?;
 
     // /Info: gỡ tham chiếu trong trailer + xoá object đích.
     if let Ok(id) = doc.trailer.get(b"Info").and_then(|o| o.as_reference()) {
@@ -38,7 +40,7 @@ pub fn strip_metadata(input: &Path, output: &Path) -> Result<(), EngineError> {
 
     // Object vừa xoá thường là object số lớn nhất (/Info hay nằm cuối) → đồng
     // bộ max_id để trailer /Size khớp số object thật (qpdf --check sạch).
-    crate::pdfobj::save(&mut doc, output)
+    w.save(&mut doc, output)
 }
 
 /// Kích thước một trang theo điểm PDF (points, 1/72 inch).

@@ -221,7 +221,7 @@ fn subtree_has_content(e: &[Elem], i: usize) -> bool {
 
 /// Kiểm tra trợ năng. `quick` = chỉ nhóm Tài liệu (như Quick Check).
 pub fn check_accessibility(pdfium: &Pdfium, input: &Path, quick: bool) -> Result<Vec<A11yCheck>, EngineError> {
-    let doc = pdfobj::load(input)?;
+    let doc = pdfobj::load_readable(input)?;
     let cat = doc.catalog().map_err(pdfobj::lerr("catalog"))?.clone();
     let pages = pdfobj::page_ids(&doc);
     let elems = struct_elems(&doc);
@@ -645,7 +645,7 @@ fn humanize(name: &str) -> String {
 
 /// Áp sửa tự động, ghi `output`. Trả số thay đổi.
 pub fn fix_accessibility(input: &Path, output: &Path, fx: &A11yFixes) -> Result<usize, EngineError> {
-    let mut doc = pdfobj::load(input)?;
+    let (mut doc, w) = pdfobj::open_for_write(input)?;
     let mut n = 0;
     if let Some(t) = fx.title.as_ref().filter(|t| !t.trim().is_empty()) {
         docprops::set_info_and_xmp(&mut doc, &DocPropsUpdate { title: Some(t.trim().to_string()), ..Default::default() })?;
@@ -726,7 +726,7 @@ pub fn fix_accessibility(input: &Path, output: &Path, fx: &A11yFixes) -> Result<
     if fx.bookmarks_from_headings {
         n += bookmarks_from_headings(&mut doc);
     }
-    pdfobj::save(&mut doc, output)?;
+    w.save(&mut doc, output)?;
     Ok(n)
 }
 
@@ -883,7 +883,7 @@ pub struct FigureInfo {
 }
 
 pub fn list_figures(input: &Path) -> Result<Vec<FigureInfo>, EngineError> {
-    let doc = pdfobj::load(input)?;
+    let doc = pdfobj::load_readable(input)?;
     let elems = struct_elems(&doc);
     let pages = pdfobj::page_ids(&doc);
     let mut boxes_cache: BTreeMap<ObjectId, BTreeMap<i64, [f32; 4]>> = BTreeMap::new();
@@ -1083,7 +1083,7 @@ fn mcid_boxes(doc: &Document, pid: ObjectId) -> BTreeMap<i64, [f32; 4]> {
 
 /// Ghi /Alt cho các phần tử (id "n g"); chuỗi rỗng = gỡ /Alt.
 pub fn set_alt_texts(input: &Path, output: &Path, alts: &[(String, String)]) -> Result<usize, EngineError> {
-    let mut doc = pdfobj::load(input)?;
+    let (mut doc, w) = pdfobj::open_for_write(input)?;
     let mut n = 0;
     for (id, alt) in alts {
         let mut it = id.split_whitespace();
@@ -1099,6 +1099,6 @@ pub fn set_alt_texts(input: &Path, output: &Path, alts: &[(String, String)]) -> 
             n += 1;
         }
     }
-    pdfobj::save(&mut doc, output)?;
+    w.save(&mut doc, output)?;
     Ok(n)
 }

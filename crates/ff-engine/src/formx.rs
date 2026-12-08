@@ -509,7 +509,7 @@ fn border_from_str(s: &str) -> Border {
 
 /// Liệt kê mọi widget của form, theo thứ tự Tab (trang → /Tabs → /Annots).
 pub fn list_widgets(input: &Path) -> Result<Vec<WidgetInfo>, EngineError> {
-    let doc = crate::pdfobj::load(input)?;
+    let doc = crate::pdfobj::load_readable(input)?;
     Ok(widgets_of(&doc))
 }
 
@@ -885,11 +885,10 @@ fn set_value(doc: &mut Document, node: &FieldNode, fv: &FillValue) -> bool {
 
 /// Điền form + dựng lại appearance (tiếng Việt dùng font nhúng). Trả số field đã điền.
 pub fn fill_form(input: &Path, values: &[FillValue], output: &Path) -> Result<usize, EngineError> {
-    let mut doc = crate::pdfobj::load(input)?;
+    let (mut doc, w) = crate::pdfobj::open_for_write(input)?;
     let n = fill_doc(&mut doc, values)?;
     doc.prune_objects();
-    crate::pdfobj::sync_max_id(&mut doc);
-    doc.save(output).map_err(le("save"))?;
+    w.save(&mut doc, output)?;
     Ok(n)
 }
 
@@ -917,7 +916,7 @@ pub(crate) fn fill_doc(doc: &mut Document, values: &[FillValue]) -> Result<usize
 /// Reset form: đưa mọi field về giá trị mặc định (/DV); `clear` = xoá trắng
 /// hẳn (bỏ qua /DV). `names` rỗng = mọi field. Trả số field đã đặt lại.
 pub fn reset_form(input: &Path, output: &Path, names: &[String], clear: bool) -> Result<usize, EngineError> {
-    let mut doc = crate::pdfobj::load(input)?;
+    let (mut doc, w) = crate::pdfobj::open_for_write(input)?;
     let acro = ensure_acroform(&mut doc)?;
     let mut fonts = ApFonts::prepare(&mut doc, acro)?;
     let mut done = BTreeSet::new();
@@ -950,8 +949,7 @@ pub fn reset_form(input: &Path, output: &Path, names: &[String], clear: bool) ->
     }
     finalize_appearances(&mut doc, acro, &mut fonts, &done);
     doc.prune_objects(); // bỏ AP cũ mồ côi (file không phình dần sau mỗi lần lưu)
-    crate::pdfobj::sync_max_id(&mut doc);
-    doc.save(output).map_err(le("save"))?;
+    w.save(&mut doc, output)?;
     Ok(n)
 }
 
@@ -1604,7 +1602,7 @@ pub fn apply_form_changes(
     fills: &[FillValue],
     output: &Path,
 ) -> Result<usize, EngineError> {
-    let mut doc = crate::pdfobj::load(input)?;
+    let (mut doc, w) = crate::pdfobj::open_for_write(input)?;
     let acro = ensure_acroform(&mut doc)?;
     let mut fonts = ApFonts::prepare(&mut doc, acro)?;
     let mut touched: BTreeSet<ObjectId> = BTreeSet::new();
@@ -1667,8 +1665,7 @@ pub fn apply_form_changes(
     }
     finalize_appearances(&mut doc, acro, &mut fonts, &done);
     doc.prune_objects(); // bỏ AP cũ mồ côi (file không phình dần sau mỗi lần lưu)
-    crate::pdfobj::sync_max_id(&mut doc);
-    doc.save(output).map_err(le("save"))?;
+    w.save(&mut doc, output)?;
     Ok(created)
 }
 
