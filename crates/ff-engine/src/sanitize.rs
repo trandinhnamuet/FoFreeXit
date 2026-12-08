@@ -433,17 +433,44 @@ fn append_content_isolated(doc: &mut Document, page_id: ObjectId, content: Vec<u
 
 fn attachments(doc: &mut Document, apply: bool, removed: &mut BTreeSet<ObjectId>) -> usize {
     let mut n = 0;
+    let mut counted: BTreeSet<ObjectId> = BTreeSet::new();
     if let Ok(cat) = doc.catalog() {
         if let Some(names) = dict_of(doc, cat, b"Names") {
             if let Some(ef) = dict_of(doc, names, b"EmbeddedFiles") {
-                n += pdfobj::name_tree_entries(doc, ef).len();
+                let entries = pdfobj::name_tree_entries(doc, ef);
+                counted.extend(entries.iter().filter_map(|(_, v)| v.as_reference().ok()));
+                n += entries.len();
             }
         }
     }
     let af = doc.objects.values().filter(|o| obj_dict(o).map(|d| d.has(b"AF")).unwrap_or(false)).count();
     n += af;
     n += annots_where(doc, apply, removed, |d| subtype(d) == b"FileAttachment");
+    // Mọi /Filespec có /EF — kể cả khi KHÔNG nằm trong name tree /EmbeddedFiles
+    // và không gắn FileAttachment (vd /FS của chú thích /Screen, /RichMedia,
+    // đích của /GoToE): trước đây examine không đếm và sanitize không xoá, tệp
+    // nhúng vẫn còn nguyên bytes trong file.
+    let stray: Vec<ObjectId> = doc
+        .objects
+        .iter()
+        .filter(|(id, o)| !counted.contains(id) && obj_dict(o).map(|d| d.has(b"EF")).unwrap_or(false))
+        .map(|(id, _)| *id)
+        .collect();
+    n += stray.len();
     if apply {
+        // Gỡ /EF (và /RF) ở MỌI Filespec, kể cả cái trong name tree.
+        let all: Vec<ObjectId> = doc
+            .objects
+            .iter()
+            .filter(|(_, o)| obj_dict(o).map(|d| d.has(b"EF") || d.has(b"RF")).unwrap_or(false))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in all {
+            if let Some(d) = doc.objects.get_mut(&id).and_then(obj_dict_mut) {
+                d.remove(b"EF");
+                d.remove(b"RF");
+            }
+        }
         if let Some(rid) = pdfobj::root_id(doc) {
             let names_ref = doc
                 .get_dictionary(rid)
@@ -727,6 +754,22 @@ struct Filter<'a> {
     strip_hidden_text: bool,
     count_oc: usize,
     count_tr3: usize,
+    /// XObject bị BỎ vì nằm trong lớp ẩn / bị gắn /OC ẩn.
+    hidden_x: BTreeSet<ObjectId>,
+    /// XObject vẫn được vẽ ở đâu đó (không được xoá nội dung).
+    visible_x: BTreeSet<ObjectId>,
+}
+
+impl Filter<'_> {
+    fn new(oc: Option<&OcState>, strip_hidden_text: bool) -> Filter<'_> {
+        Filter { oc, strip_hidden_text, count_oc: 0, count_tr3: 0, hidden_x: BTreeSet::new(), visible_x: BTreeSet::new() }
+    }
+}
+
+/// ObjectId của XObject mà toán tử `Do` trỏ tới (theo /XObject của resources).
+fn xobject_id(xobjs: Option<&Dictionary>, op: &Operation) -> Option<ObjectId> {
+    let n = op.operands.first().and_then(|o| o.as_name().ok())?;
+    xobjs?.get(n).ok()?.as_reference().ok()
 }
 
 /// Lọc 1 dãy toán tử: bỏ nội dung trong vùng OC ẩn (và/hoặc chữ Tr 3). Trả
@@ -775,6 +818,12 @@ fn filter_ops(doc: &Document, res: Option<&Dictionary>, ops: &[Operation], f: &m
         }
         let op_name = op.operator.as_str();
         if hidden_now && is_paint_op(op_name) {
+            if op_name == "Do" && f.oc.is_some() {
+                // Nội dung của XObject bị bỏ vẫn nằm trong file → ghi nhận để xoá.
+                if let Some(id) = xobject_id(xobjs, op) {
+                    f.hidden_x.insert(id);
+                }
+            }
             out.extend(neutralize(op));
             changed = true;
             continue;
@@ -790,6 +839,13 @@ fn filter_ops(doc: &Document, res: Option<&Dictionary>, ops: &[Operation], f: &m
                 .and_then(|xd| xd.get(b"OC").ok())
                 .map(|oc| f.oc.unwrap().hidden(doc, oc))
                 .unwrap_or(false);
+            if let Some(id) = xobject_id(xobjs, op) {
+                if hidden_x {
+                    f.hidden_x.insert(id);
+                } else {
+                    f.visible_x.insert(id);
+                }
+            }
             if hidden_x {
                 f.count_oc += 1;
                 changed = true;
@@ -915,11 +971,29 @@ fn hidden_layers(doc: &mut Document, apply: bool, removed: &mut BTreeSet<ObjectI
     if !apply {
         return n_off;
     }
+    // Một Filter dùng chung cho mọi đơn vị nội dung: chỉ xoá nội dung của
+    // XObject khi nó KHÔNG được vẽ ở bất kỳ chỗ hiện nào khác.
+    let mut f = Filter::new(Some(&state), false);
+    let mut edits: Vec<(Target, Vec<Operation>)> = Vec::new();
     for (t, res) in content_units(doc) {
         let Some(ops) = unit_ops(doc, &t) else { continue };
-        let mut f = Filter { oc: Some(&state), strip_hidden_text: false, count_oc: 0, count_tr3: 0 };
         if let Some(new_ops) = filter_ops(doc, res.as_ref(), &ops, &mut f) {
-            write_unit(doc, &t, new_ops);
+            edits.push((t, new_ops));
+        }
+    }
+    for (t, new_ops) in edits {
+        write_unit(doc, &t, new_ops);
+    }
+    // XObject CHỈ xuất hiện trong lớp ẩn: bỏ lệnh vẽ thôi là chưa đủ, nội dung
+    // (chữ/ảnh) vẫn nằm nguyên trong file — thay bằng Form XObject rỗng.
+    let dead: Vec<ObjectId> = f.hidden_x.difference(&f.visible_x).copied().collect();
+    for id in dead {
+        if let Some(obj) = doc.objects.get_mut(&id) {
+            let mut d = Dictionary::new();
+            d.set("Type", Object::Name(b"XObject".to_vec()));
+            d.set("Subtype", Object::Name(b"Form".to_vec()));
+            d.set("BBox", Object::Array(vec![0.into(), 0.into(), 0.into(), 0.into()]));
+            *obj = Object::Stream(Stream::new(d, Vec::new()));
         }
     }
     // Annotation thuộc lớp ẩn → xoá; lớp hiện → bỏ ràng buộc /OC.
@@ -970,7 +1044,7 @@ fn hidden_text(doc: &mut Document, apply: bool) -> usize {
             total += count_tr3(&ops);
             continue;
         }
-        let mut f = Filter { oc: None, strip_hidden_text: true, count_oc: 0, count_tr3: 0 };
+        let mut f = Filter::new(None, true);
         if let Some(new_ops) = filter_ops(doc, res.as_ref(), &ops, &mut f) {
             write_unit(doc, &t, new_ops);
         }
@@ -983,7 +1057,7 @@ fn hidden_text(doc: &mut Document, apply: bool) -> usize {
 
 /// Gỡ mọi tham chiếu tới object đã xoá (StructTree OBJR, /Popup, /IRT,
 /// /Parent, /Fields…) để prune dọn được và không để tham chiếu treo.
-fn scrub_references(doc: &mut Document, removed: &BTreeSet<ObjectId>) {
+pub(crate) fn scrub_references(doc: &mut Document, removed: &BTreeSet<ObjectId>) {
     let mut removed = removed.clone();
     // OBJR gián tiếp trỏ tới object đã xoá → coi như đã xoá luôn.
     for (id, obj) in doc.objects.iter() {

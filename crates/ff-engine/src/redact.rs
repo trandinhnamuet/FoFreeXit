@@ -352,7 +352,215 @@ pub fn redact_areas_styled(
     document
         .save_to_file(output)
         .map_err(|e| EngineError::Pdfium(format!("lưu file: {}", crate::pdfium_msg(&e))))?;
+    // Xoá object khỏi trang là CHƯA ĐỦ: giá trị field, ảnh thu nhỏ trang và
+    // chữ trong cây thẻ vẫn nằm nguyên trong file (xem `scrub_after_redact`).
+    // Best-effort: lỗi/panic thì giữ nguyên kết quả của PDFium.
+    let _ = std::panic::catch_unwind(|| scrub_after_redact(output, page_index));
     Ok(touched + removed_annots)
+}
+
+/// Dọn dữ liệu CÒN SÓT sau khi PDFium ghi file đã redact:
+/// - `/AcroForm`: field không còn widget nào trên trang vẫn giữ `/V` = đúng
+///   giá trị vừa bị bôi đen;
+/// - `/Thumb`: ảnh thu nhỏ của trang được chụp TRƯỚC khi redact — mở bằng
+///   trình duyệt PDF khác là thấy lại nguyên nội dung;
+/// - `/ActualText` + `/Alt` của các phần tử cây thẻ thuộc trang vừa redact:
+///   đây là chữ dành cho trình đọc màn hình, chép ra được y như text thường.
+///   Xoá cả trang (thà thừa còn hơn sót — đúng nguyên tắc của module này; sau
+///   khi PDFium dựng lại nội dung thì marked-content của trang cũng đã mất).
+///
+/// Bỏ qua file mã hoá: lopdf sẽ ghi lại KHÔNG mã hoá, làm mất bảo vệ.
+fn scrub_after_redact(path: &Path, page_index: u16) -> Option<()> {
+    use std::collections::BTreeSet;
+
+    use lopdf::{Dictionary, Document, Object, ObjectId};
+
+    let raw = std::fs::read(path).ok()?;
+    if raw.windows(8).any(|w| w == b"/Encrypt") {
+        return None;
+    }
+    let mut doc = Document::load_mem(&raw).ok()?;
+    let mut changed = false;
+
+    // --- /Thumb + chữ cây thẻ của trang vừa redact.
+    let page_id = doc.get_pages().get(&(page_index as u32 + 1)).copied();
+    if let Some(pid) = page_id {
+        if let Ok(p) = doc.get_dictionary_mut(pid) {
+            if p.has(b"Thumb") {
+                p.remove(b"Thumb");
+                changed = true;
+            }
+        }
+        let mut victims: BTreeSet<ObjectId> = doc
+            .objects
+            .iter()
+            .filter(|(_, o)| {
+                o.as_dict()
+                    .map(|d| {
+                        (d.has(b"ActualText") || d.has(b"Alt"))
+                            && d.get(b"Pg").and_then(Object::as_reference).ok() == Some(pid)
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        // /Pg được KẾ THỪA từ phần tử cha → phải duyệt cây thẻ mới biết hết
+        // phần tử nào thuộc trang vừa redact.
+        if let Some(root) = doc
+            .trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+            .ok()
+            .and_then(|r| doc.get_dictionary(r).ok())
+            .and_then(|c| c.get(b"StructTreeRoot").ok())
+            .cloned()
+        {
+            let mut seen = BTreeSet::new();
+            collect_tagged_on_page(&doc, &root, None, pid, &mut victims, &mut seen, 0);
+        }
+        for id in victims {
+            if let Ok(d) = doc.get_dictionary_mut(id) {
+                d.remove(b"ActualText");
+                d.remove(b"Alt");
+                changed = true;
+            }
+        }
+    }
+
+    // Annotation còn sống = còn nằm trong /Annots của một trang nào đó.
+    let mut live: BTreeSet<ObjectId> = BTreeSet::new();
+    for (_, pid) in doc.get_pages() {
+        let Ok(page) = doc.get_dictionary(pid) else { continue };
+        let annots = match page.get(b"Annots") {
+            Ok(Object::Reference(r)) => doc.get_object(*r).and_then(Object::as_array).ok(),
+            Ok(Object::Array(a)) => Some(a),
+            _ => None,
+        };
+        if let Some(a) = annots {
+            live.extend(a.iter().filter_map(|o| o.as_reference().ok()));
+        }
+    }
+    fn alive(doc: &Document, id: ObjectId, live: &BTreeSet<ObjectId>, depth: u32) -> bool {
+        if live.contains(&id) {
+            return true;
+        }
+        if depth > 32 {
+            return false;
+        }
+        let Ok(d) = doc.get_dictionary(id) else { return false };
+        d.get(b"Kids")
+            .and_then(Object::as_array)
+            .map(|kids| kids.iter().filter_map(|k| k.as_reference().ok()).any(|k| alive(doc, k, live, depth + 1)))
+            .unwrap_or(false)
+    }
+
+    // --- Field mồ côi trong /AcroForm (phần còn lại của tài liệu giữ nguyên).
+    let acro_info = (|| -> Option<(ObjectId, Option<ObjectId>, Dictionary, Option<ObjectId>, Vec<Object>)> {
+        let root = doc.trailer.get(b"Root").and_then(Object::as_reference).ok()?;
+        let acro_ref = doc.get_dictionary(root).ok()?.get(b"AcroForm").ok()?.as_reference().ok();
+        let acro: Dictionary = match acro_ref {
+            Some(id) => doc.get_dictionary(id).ok()?.clone(),
+            None => doc.get_dictionary(root).ok()?.get(b"AcroForm").and_then(Object::as_dict).ok()?.clone(),
+        };
+        let fields_ref = acro.get(b"Fields").and_then(Object::as_reference).ok();
+        let fields: Vec<Object> = match fields_ref {
+            Some(id) => doc.get_object(id).and_then(Object::as_array).ok()?.clone(),
+            None => acro.get(b"Fields").and_then(Object::as_array).ok()?.clone(),
+        };
+        Some((root, acro_ref, acro, fields_ref, fields))
+    })();
+    if let Some((root, acro_ref, acro, fields_ref, fields)) = acro_info {
+        let kept: Vec<Object> = fields
+            .iter()
+            .filter(|f| f.as_reference().map(|id| alive(&doc, id, &live, 0)).unwrap_or(true))
+            .cloned()
+            .collect();
+        if kept.len() != fields.len() {
+            changed = true;
+            if kept.is_empty() {
+                if let Ok(c) = doc.get_dictionary_mut(root) {
+                    c.remove(b"AcroForm");
+                }
+            } else {
+                match fields_ref {
+                    Some(id) => {
+                        if let Some(o) = doc.objects.get_mut(&id) {
+                            *o = Object::Array(kept);
+                        }
+                    }
+                    None => {
+                        let mut a = acro.clone();
+                        a.set("Fields", Object::Array(kept));
+                        match acro_ref {
+                            Some(id) => {
+                                if let Ok(d) = doc.get_dictionary_mut(id) {
+                                    *d = a;
+                                }
+                            }
+                            None => {
+                                if let Ok(c) = doc.get_dictionary_mut(root) {
+                                    c.set("AcroForm", Object::Dictionary(a));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !changed {
+        return None; // không có gì sót → giữ nguyên file PDFium đã ghi
+    }
+    doc.prune_objects();
+    crate::pdfobj::sync_max_id(&mut doc);
+    doc.save(path).ok()?;
+    Some(())
+}
+
+/// Duyệt cây thẻ, gom phần tử có /ActualText hoặc /Alt thuộc trang `page`
+/// (/Pg kế thừa từ cha khi phần tử không tự khai).
+fn collect_tagged_on_page(
+    doc: &lopdf::Document,
+    node: &lopdf::Object,
+    inherited_pg: Option<lopdf::ObjectId>,
+    page: lopdf::ObjectId,
+    out: &mut std::collections::BTreeSet<lopdf::ObjectId>,
+    seen: &mut std::collections::BTreeSet<lopdf::ObjectId>,
+    depth: u32,
+) {
+    use lopdf::Object;
+
+    if depth > 64 {
+        return;
+    }
+    match node {
+        Object::Array(a) => {
+            for x in a {
+                collect_tagged_on_page(doc, x, inherited_pg, page, out, seen, depth + 1);
+            }
+        }
+        Object::Reference(id) => {
+            if !seen.insert(*id) {
+                return;
+            }
+            if let Ok(d) = doc.get_dictionary(*id) {
+                let pg = d.get(b"Pg").and_then(Object::as_reference).ok().or(inherited_pg);
+                if pg == Some(page) && (d.has(b"ActualText") || d.has(b"Alt")) {
+                    out.insert(*id);
+                }
+                if let Ok(k) = d.get(b"K") {
+                    collect_tagged_on_page(doc, &k.clone(), pg, page, out, seen, depth + 1);
+                }
+            }
+        }
+        Object::Dictionary(d) => {
+            let pg = d.get(b"Pg").and_then(Object::as_reference).ok().or(inherited_pg);
+            if let Ok(k) = d.get(b"K") {
+                collect_tagged_on_page(doc, &k.clone(), pg, page, out, seen, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Bề rộng chuỗi (điểm) ở cỡ `size` theo metrics font.

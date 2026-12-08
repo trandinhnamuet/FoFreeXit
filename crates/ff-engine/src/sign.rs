@@ -1234,6 +1234,12 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
         if is_usage_rights_sig(&bytes, br_pos) {
             continue;
         }
+        // "/ByteRange" có thể nằm trong văn bản/comment bất kỳ (kẻ tấn công rải
+        // chuỗi mồi). Chỉ coi là chữ ký khi object bao quanh thật sự có
+        // /Contents — nếu không, bỏ qua thay vì báo một chữ ký hỏng ma.
+        if !sig_object_window(&bytes, br_pos, br_pos).windows(9).any(|w| w == b"/Contents") {
+            continue;
+        }
         // Tệp bị GHI LẠI toàn bộ sau khi ký (không phải lưu tăng dần) → offset
         // /ByteRange không còn khớp nội dung: chữ ký vẫn còn nhưng đã HỎNG — phải
         // báo "không hợp lệ", không được lặng lẽ coi như tài liệu chưa ký.
@@ -1249,7 +1255,12 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
                 ..Default::default()
             }
         };
-        if a0 + a1 > bytes.len() || b0 + b1 > bytes.len() || a1 > b0 {
+        // ByteRange hợp lệ theo chuẩn: đoạn 1 PHẢI bắt đầu từ byte 0 (nếu không,
+        // phần đầu file nằm ngoài vùng được ký mà vẫn hiển thị), hai đoạn không
+        // chồng nhau và nằm gọn trong file. Sai → chữ ký hỏng.
+        let in_file = a0.checked_add(a1).map(|e| e <= bytes.len()).unwrap_or(false)
+            && b0.checked_add(b1).map(|e| e <= bytes.len()).unwrap_or(false);
+        if a0 != 0 || a1 == 0 || b1 == 0 || a1 > b0 || !in_file {
             let mut c = broken(&bytes);
             c.revision = out.len() + 1;
             out.push(c);
@@ -1271,8 +1282,7 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
 
         let covers_document = b0 + b1 == bytes.len();
         let meta = sig_dict_meta(&bytes, br_pos, b0);
-        let tail = &bytes[(b0 + b1).min(bytes.len())..];
-        let later_changes_are_signatures = !covers_document && find_from(tail, b"/ByteRange", 0).is_some();
+        let later_changes_are_signatures = !covers_document && later_changes_only_signatures(&bytes, b0 + b1);
 
         let mut check = match verify_cms(&cms_der, &bytes[a0..a0 + a1], &bytes[b0..b0 + b1]) {
             Ok(c) => c,
@@ -1300,34 +1310,186 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
     Ok(out)
 }
 
+/// Vùng byte của object chứa `/ByteRange` ở `br_pos` (từ " obj" gần nhất phía
+/// trước tới "endobj" sau `contents_end`). Luôn trả lát cắt hợp lệ — `from` và
+/// `to` tính từ hai phép dò độc lập nên có thể đảo ngược trên tệp dị dạng
+/// (trước đây gây panic "slice index starts at … ends at …").
+fn sig_object_window(bytes: &[u8], br_pos: usize, contents_end: usize) -> &[u8] {
+    const BACK: usize = 256 * 1024;
+    let lo = br_pos.saturating_sub(BACK);
+    let from = rfind(&bytes[lo..br_pos.min(bytes.len())], b"obj").map(|p| p + lo).unwrap_or(lo);
+    let to = find_from(bytes, b"endobj", contents_end.min(bytes.len()))
+        .unwrap_or(bytes.len())
+        .min(contents_end.saturating_add(65536))
+        .min(bytes.len())
+        .max(from);
+    &bytes[from..to]
+}
+
 /// Signature dict chứa `/ByteRange` ở `br_pos` là chữ ký quyền sử dụng
 /// (/Reference [<< /TransformMethod /UR3 >>]) chứ không phải chữ ký tài liệu.
 fn is_usage_rights_sig(bytes: &[u8], br_pos: usize) -> bool {
     // /Contents (hex, có thể hàng chục KB) thường nằm GIỮA /Reference và
     // /ByteRange → lùi xa tới đầu object (hex chỉ gồm 0-9a-fA-F nên không thể
-    // chứa "obj" hay "/UR3").
-    const BACK: usize = 256 * 1024;
-    let from = rfind(&bytes[br_pos.saturating_sub(BACK)..br_pos], b"obj")
-        .map(|p| p + br_pos.saturating_sub(BACK))
-        .unwrap_or(br_pos.saturating_sub(BACK));
-    let to = find_from(bytes, b"endobj", br_pos).unwrap_or(bytes.len()).min(br_pos + 65536).min(bytes.len());
-    let win = &bytes[from..to];
-    // Hex của /Contents chỉ gồm 0-9A-F → "UR3"/"/UR " không thể khớp nhầm vào đó.
-    find_from(win, b"/UR3", 0).is_some() || find_from(win, b"/TransformMethod/UR", 0).is_some()
-        || find_from(win, b"/TransformMethod /UR", 0).is_some()
+    // chứa "obj" hay "/TransformMethod").
+    let win = sig_object_window(bytes, br_pos, br_pos);
+    // CHỈ nhận khi /UR3 là GIÁ TRỊ của /TransformMethod. Trước đây chỉ cần chuỗi
+    // "/UR3" xuất hiện đâu đó trong dict là bỏ qua cả chữ ký — kẻ gian chỉ cần
+    // đặt "/UR3" vào /Reason là chữ ký (đã bị sửa) biến mất khỏi báo cáo.
+    let mut i = 0;
+    while let Some(p) = find_from(win, b"/TransformMethod", i) {
+        let mut j = p + b"/TransformMethod".len();
+        while win.get(j).map(|c| c.is_ascii_whitespace()).unwrap_or(false) {
+            j += 1;
+        }
+        if win[j..].starts_with(b"/UR") {
+            return true;
+        }
+        i = p + 1;
+    }
+    false
+}
+
+/// Phần nối thêm sau khi ký có CHỈ gồm chữ ký mới không?
+///
+/// So SÁNH THẬT ở tầng object giữa bản tài liệu lúc ký (`bytes[..signed_end]`)
+/// và bản hiện tại: mọi object mới phải thuộc về một chữ ký mới, mọi object bị
+/// sửa chỉ được khác đúng ở chỗ "mọc thêm" tham chiếu tới chữ ký đó
+/// (/Annots, /Fields, /AcroForm, /V, /AP, /SigFlags, cờ /F của ô chữ ký).
+/// Trước đây chỉ dò chuỗi "/ByteRange" trong phần đuôi — chỉ cần một comment
+/// `% /ByteRange` là mọi sửa đổi sau khi ký được báo là "chỉ thêm chữ ký".
+fn later_changes_only_signatures(bytes: &[u8], signed_end: usize) -> bool {
+    if signed_end > bytes.len() {
+        return false;
+    }
+    let (Ok(old), Ok(new)) = (Document::load_mem(&bytes[..signed_end]), Document::load_mem(bytes)) else {
+        return false; // không đọc được → không dám khẳng định là an toàn
+    };
+    if old.trailer.get(b"Root").ok() != new.trailer.get(b"Root").ok() {
+        return false;
+    }
+    // Object chỉ có ở bản mới.
+    let fresh: BTreeMap<ObjectId, &Object> =
+        new.objects.iter().filter(|(id, _)| !old.objects.contains_key(id)).map(|(i, o)| (*i, o)).collect();
+    // Gốc lan toả: sig dict mới, widget /Sig mới, AcroForm mới.
+    let mut roots: Vec<ObjectId> = Vec::new();
+    for (id, obj) in &fresh {
+        let Some(d) = obj.as_dict().ok() else { continue };
+        let is_sig = d.has(b"ByteRange") && d.has(b"Contents");
+        let is_sig_widget = d.get(b"Subtype").and_then(|o| o.as_name()).ok() == Some(b"Widget")
+            && d.get(b"FT").and_then(|o| o.as_name()).ok() == Some(b"Sig");
+        let is_acro = d.has(b"Fields") && d.has(b"SigFlags");
+        if is_sig || is_sig_widget || is_acro {
+            roots.push(*id);
+        }
+    }
+    // Bao đóng tham chiếu, chỉ trong các object mới.
+    let mut allowed: std::collections::BTreeSet<ObjectId> = std::collections::BTreeSet::new();
+    while let Some(id) = roots.pop() {
+        if !fresh.contains_key(&id) || !allowed.insert(id) {
+            continue;
+        }
+        if let Some(o) = new.objects.get(&id) {
+            refs_of(o, &mut roots);
+        }
+    }
+    // 1) Phải THẬT SỰ có chữ ký mới, và mọi object mới đều thuộc về nó. Bản
+    //    cập nhật tăng dần luôn kèm object cấu trúc (xref stream / object
+    //    stream) — không phải nội dung nên bỏ qua (lopdf đã bung ObjStm thành
+    //    từng object riêng, chúng vẫn bị kiểm).
+    let structural = |o: &Object| {
+        matches!(o, Object::Stream(s) if matches!(
+            s.dict.get(b"Type").and_then(|t| t.as_name()).ok(), Some(b"XRef") | Some(b"ObjStm")))
+    };
+    if allowed.is_empty() || fresh.iter().any(|(id, o)| !allowed.contains(id) && !structural(o)) {
+        return false;
+    }
+    // 2) Không được xoá object cũ.
+    if old.objects.keys().any(|id| !new.objects.contains_key(id)) {
+        return false;
+    }
+    // 3) Object bị sửa: bỏ mọi tham chiếu tới object của chữ ký mới rồi phải
+    //    trùng khớp bản cũ.
+    for (id, o_new) in new.objects.iter() {
+        let Some(o_old) = old.objects.get(id) else { continue };
+        if o_new == o_old {
+            continue;
+        }
+        let sig_widget = o_new
+            .as_dict()
+            .ok()
+            .map(|d| d.get(b"FT").and_then(|o| o.as_name()).ok() == Some(b"Sig"))
+            .unwrap_or(false);
+        if strip_sig_refs(o_new, &allowed, sig_widget) != strip_sig_refs(o_old, &allowed, sig_widget) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Thu mọi ObjectId được tham chiếu bên trong `o`.
+fn refs_of(o: &Object, out: &mut Vec<ObjectId>) {
+    match o {
+        Object::Reference(r) => out.push(*r),
+        Object::Array(a) => a.iter().for_each(|x| refs_of(x, out)),
+        Object::Dictionary(d) => d.iter().for_each(|(_, v)| refs_of(v, out)),
+        Object::Stream(s) => s.dict.iter().for_each(|(_, v)| refs_of(v, out)),
+        _ => {}
+    }
+}
+
+/// Bản sao của `o` đã bỏ mọi tham chiếu tới object chữ ký mới (`allowed`),
+/// bỏ /SigFlags, bỏ mảng /Annots + /Fields rỗng còn lại, và bỏ cờ /F của ô
+/// chữ ký — những thay đổi mà việc ký hợp lệ bắt buộc phải tạo ra.
+fn strip_sig_refs(o: &Object, allowed: &std::collections::BTreeSet<ObjectId>, sig_widget: bool) -> Object {
+    match o {
+        Object::Array(a) => Object::Array(
+            a.iter()
+                .filter(|x| !matches!(x, Object::Reference(r) if allowed.contains(r)))
+                .map(|x| strip_sig_refs(x, allowed, sig_widget))
+                .collect(),
+        ),
+        Object::Dictionary(d) => Object::Dictionary(strip_dict(d, allowed, sig_widget)),
+        Object::Stream(s) => {
+            let mut ns = lopdf::Stream::new(strip_dict(&s.dict, allowed, sig_widget), s.content.clone());
+            ns.allows_compression = s.allows_compression;
+            Object::Stream(ns)
+        }
+        other => other.clone(),
+    }
+}
+
+fn strip_dict(
+    d: &Dictionary,
+    allowed: &std::collections::BTreeSet<ObjectId>,
+    sig_widget: bool,
+) -> Dictionary {
+    let mut out = Dictionary::new();
+    for (k, v) in d.iter() {
+        if matches!(v, Object::Reference(r) if allowed.contains(r)) {
+            continue;
+        }
+        if k.as_slice() == b"SigFlags" || (sig_widget && k.as_slice() == b"F") {
+            continue;
+        }
+        let nv = strip_sig_refs(v, allowed, sig_widget);
+        // /Annots, /Fields chỉ còn mảng rỗng = trước khi ký chúng chưa tồn tại.
+        if matches!(k.as_slice(), b"Annots" | b"Fields") {
+            if let Object::Array(a) = &nv {
+                if a.is_empty() {
+                    continue;
+                }
+            }
+        }
+        out.set(k.clone(), nv);
+    }
+    out
 }
 
 /// Đọc các khoá text của signature dict chứa `/ByteRange` ở `br_pos`
 /// (vùng từ " obj" gần nhất phía trước tới "endobj" sau Contents).
 fn sig_dict_meta(bytes: &[u8], br_pos: usize, contents_end: usize) -> HashMap<String, String> {
-    let from = rfind(&bytes[br_pos.saturating_sub(4096)..br_pos], b"obj")
-        .map(|p| p + br_pos.saturating_sub(4096))
-        .unwrap_or(br_pos.saturating_sub(4096));
-    let to = find_from(bytes, b"endobj", contents_end)
-        .unwrap_or(bytes.len())
-        .min(contents_end + 16384)
-        .min(bytes.len());
-    let win = &bytes[from..to];
+    let win = sig_object_window(bytes, br_pos, contents_end);
     let mut m = HashMap::new();
     for key in ["Name", "Reason", "Location", "ContactInfo", "M"] {
         let needle = format!("/{key}");

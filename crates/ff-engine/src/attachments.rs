@@ -318,8 +318,14 @@ pub fn apply_attachment_ops(input: &Path, ops: &[AttachmentOp], output: &Path) -
 /// Đuôi tệp có thể chạy mã (mở bằng ứng dụng mặc định cần cảnh báo).
 pub fn is_risky_file_name(name: &str) -> bool {
     const RISKY: &[&str] = &[
-        "exe", "com", "bat", "cmd", "scr", "pif", "msi", "msp", "cpl", "js", "jse", "vbs", "vbe", "wsf", "wsh", "ps1",
-        "psm1", "hta", "jar", "lnk", "reg", "dll", "sys", "sh", "app", "apk", "gadget", "inf", "url", "iso", "vhd",
+        "exe", "com", "bat", "cmd", "scr", "pif", "msi", "msp", "msc", "cpl", "js", "jse", "vbs", "vbe", "wsf", "wsc",
+        "wsh", "ps1", "psm1", "hta", "jar", "lnk", "reg", "dll", "sys", "sh", "app", "apk", "gadget", "inf", "url",
+        "iso", "vhd", "chm", "scf", "xll", "pyw", "appref-ms", "settingcontent-ms", "library-ms", "diagcab",
     ];
-    name.rsplit('.').next().map(|e| RISKY.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false) && name.contains('.')
+    // Windows BỎ dấu chấm và khoảng trắng ở CUỐI tên khi mở tệp: "payload.exe."
+    // và "payload.exe " chạy đúng như "payload.exe". Không chuẩn hoá thì chỉ cần
+    // thêm một dấu chấm là lách được cảnh báo "tệp có thể chạy mã".
+    let norm = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    norm.rsplit('.').next().map(|e| RISKY.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)
+        && norm.contains('.')
 }

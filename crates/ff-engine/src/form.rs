@@ -884,7 +884,122 @@ pub fn flatten_form(
     if let Some(tmp) = &prepared {
         let _ = std::fs::remove_file(tmp);
     }
+    if result.is_ok() {
+        // Dọn phần PDFium bỏ lại (xem `strip_form_leftovers`). Best-effort:
+        // lỗi/panic trên file lạ thì giữ nguyên kết quả flatten.
+        let _ = std::panic::catch_unwind(|| strip_form_leftovers(output));
+    }
     result
+}
+
+/// Dọn rác form sau khi PDFium flatten.
+///
+/// PDFium gỡ widget khỏi /Annots và làm rỗng /AcroForm /Fields, nhưng KHÔNG
+/// thu gom object: dict của từng field (kèm `/V` = đúng giá trị người dùng đã
+/// nhập) vẫn nằm nguyên trong file, và cả cây `/XFA` (dữ liệu form dạng XML)
+/// cũng vậy — kiểm trên mẫu IRS W-9. "Làm phẳng rồi gửi đi" vì thế vẫn lộ dữ
+/// liệu. Chỉ dọn khi /Fields đã RỖNG (flatten thành công hoàn toàn); còn field
+/// tương tác thì giữ nguyên file của PDFium.
+fn strip_form_leftovers(path: &Path) -> Option<()> {
+    let raw = std::fs::read(path).ok()?;
+    // lopdf tự giải mã mật khẩu rỗng rồi ghi lại KHÔNG mã hoá → không đụng.
+    if raw.windows(8).any(|w| w == b"/Encrypt") {
+        return None;
+    }
+    let mut doc = Document::load_mem(&raw).ok()?;
+    let root = doc.trailer.get(b"Root").and_then(Object::as_reference).ok()?;
+    let acro_ref = doc.get_dictionary(root).ok()?.get(b"AcroForm").ok()?.as_reference().ok();
+    let acro = match acro_ref {
+        Some(id) => doc.get_dictionary(id).ok()?.clone(),
+        None => doc.get_dictionary(root).ok()?.get(b"AcroForm").and_then(Object::as_dict).ok()?.clone(),
+    };
+    let fields = match acro.get(b"Fields") {
+        Ok(Object::Reference(id)) => doc.get_object(*id).and_then(Object::as_array).ok().cloned(),
+        Ok(Object::Array(a)) => Some(a.clone()),
+        _ => None,
+    };
+    if !fields.map(|f| f.is_empty()).unwrap_or(false) {
+        return None;
+    }
+    if let Ok(c) = doc.get_dictionary_mut(root) {
+        c.remove(b"AcroForm");
+    }
+    // Widget/field mồ côi: prune KHÔNG dọn được chúng ở tài liệu gắn thẻ, vì
+    // cây thẻ còn trỏ tới widget bằng /OBJR (mẫu IRS W-9) — phải gỡ tham chiếu
+    // rồi mới xoá được object (và mới hết /V).
+    let live: std::collections::BTreeSet<ObjectId> = doc
+        .get_pages()
+        .values()
+        .flat_map(|pid| match doc.get_dictionary(*pid).ok().and_then(|p| p.get(b"Annots").ok()) {
+            Some(Object::Reference(id)) => doc.get_object(*id).and_then(Object::as_array).ok().cloned().unwrap_or_default(),
+            Some(Object::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        })
+        .filter_map(|o| o.as_reference().ok())
+        .collect();
+    let dead: std::collections::BTreeSet<ObjectId> = doc
+        .objects
+        .iter()
+        .filter(|(id, o)| {
+            !live.contains(id)
+                && o.as_dict()
+                    .map(|d| {
+                        d.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget")
+                            || (d.has(b"FT") && d.has(b"T"))
+                    })
+                    .unwrap_or(false)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    if !dead.is_empty() {
+        crate::sanitize::scrub_references(&mut doc, &dead);
+    }
+    // Widget còn sót trong /Annots (không còn field nào thì cũng không còn ô
+    // nhập nữa) — qpdf báo "widget not reachable from /AcroForm" nếu để lại.
+    for (_, pid) in doc.get_pages() {
+        let annots: Option<Vec<Object>> = match doc.get_dictionary(pid).ok().and_then(|p| p.get(b"Annots").ok()) {
+            Some(Object::Reference(id)) => doc.get_object(*id).and_then(Object::as_array).ok().cloned(),
+            Some(Object::Array(a)) => Some(a.clone()),
+            _ => None,
+        };
+        let Some(a) = annots else { continue };
+        let kept: Vec<Object> = a
+            .iter()
+            .filter(|o| {
+                let d = match o {
+                    Object::Reference(id) => doc.get_object(*id).and_then(Object::as_dict).ok(),
+                    Object::Dictionary(d) => Some(d),
+                    _ => None,
+                };
+                d.map(|d| d.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Widget")).unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        if kept.len() == a.len() {
+            continue;
+        }
+        let aref = doc.get_dictionary(pid).ok().and_then(|p| p.get(b"Annots").ok()).and_then(|o| o.as_reference().ok());
+        match aref {
+            Some(id) => {
+                if let Some(o) = doc.objects.get_mut(&id) {
+                    *o = Object::Array(kept);
+                }
+            }
+            None => {
+                if let Ok(p) = doc.get_dictionary_mut(pid) {
+                    if kept.is_empty() {
+                        p.remove(b"Annots");
+                    } else {
+                        p.set("Annots", Object::Array(kept));
+                    }
+                }
+            }
+        }
+    }
+    doc.prune_objects();
+    crate::pdfobj::sync_max_id(&mut doc);
+    doc.save(path).ok()?;
+    Some(())
 }
 
 fn flatten_pdfium(
