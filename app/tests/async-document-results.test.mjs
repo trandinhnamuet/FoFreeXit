@@ -85,3 +85,20 @@ test("form count from the previous document cannot replace the new count", async
   assert.equal(state.formFields.length, 0);
   assert.equal(elements.fmCount.textContent, "0");
 });
+
+test("form dialog cannot show fields from a previous document", async () => {
+  const request = deferred();
+  const state = { path: "old.pdf" };
+  let modalCount = 0;
+  const context = {
+    state,
+    invoke: () => request.promise,
+    openModal: () => { modalCount++; },
+  };
+  runInNewContext("let documentLoadSeq = 0;\n" + block("async function openFillForm()"), context);
+  const loading = context.openFillForm();
+  state.path = "new.pdf";
+  request.resolve([{ name: "old field" }]);
+  await loading;
+  assert.equal(modalCount, 0);
+});

@@ -4189,13 +4189,18 @@ function formKindLabel(kind) {
 
 // Modal liệt kê field + input để điền, nút Lưu.
 async function openFillForm() {
+  const path = state.path;
+  const loadSeq = documentLoadSeq;
+  if (!path) return;
   let fields;
   try {
-    fields = await invoke("form_list", { path: state.path });
+    fields = await invoke("form_list", { path });
   } catch (e) {
+    if (loadSeq !== documentLoadSeq || state.path !== path) return;
     actionMsg("formHint", t("form.errRead", { e }));
     return;
   }
+  if (loadSeq !== documentLoadSeq || state.path !== path) return;
   if (!fields.length) {
     openModal(t("form.fillTitle"), `<p class="muted">${t("form.noFieldsModal")}</p>
       <div class="foot"><button id="ffClose" class="primary">${t("common.close")}</button></div>`)
@@ -4227,6 +4232,7 @@ async function openFillForm() {
   `);
   box.querySelector("#ffCancel").addEventListener("click", closeModal);
   box.querySelector("#ffOk").addEventListener("click", async () => {
+    if (loadSeq !== documentLoadSeq || state.path !== path) { closeModal(); return; }
     const values = fields.map((f, i) => {
       const el = box.querySelector(`#ffv${i}`);
       let value;
@@ -4236,12 +4242,15 @@ async function openFillForm() {
     });
     const out = await invoke("pick_save_pdf");
     if (!out) return;
+    if (loadSeq !== documentLoadSeq || state.path !== path) return;
     try {
-      const n = await invoke("form_fill", { input: state.path, values, output: out });
+      const n = await invoke("form_fill", { input: path, values, output: out });
+      if (loadSeq !== documentLoadSeq || state.path !== path) return;
       closeModal();
       $("status").textContent = t("form.fillDone", { n, file: shortName(out) });
       loadDocument(out);
     } catch (e) {
+      if (loadSeq !== documentLoadSeq || state.path !== path) return;
       box.querySelector("#ffErr").textContent = t("form.err", { e });
     }
   });
