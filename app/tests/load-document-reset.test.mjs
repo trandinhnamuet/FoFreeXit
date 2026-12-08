@@ -46,6 +46,9 @@ function harness() {
     buildComments() {}, buildPages() {}, buildThumbnails() {}, buildOutline() {},
     updatePageTotal() {}, updateCurrentPage() {}, updateZoomLabel() {}, buildOrganizeGrid() {},
     refreshFormCount() {},
+    finishEditing: () => calls.push("finishEditing"),
+    closeNotePopup: () => calls.push("closeNotePopup"),
+    closeColorPopover: () => calls.push("closeColorPopover"),
     AnnotExt: { onDocLoaded: () => calls.push("annotReload") },
     window: { AnnotExt: true },
     invoke(command, args) {
@@ -93,4 +96,27 @@ test("no dialog open: nothing is closed", async () => {
   const h = harness();
   assert.equal(await h.loadDocument("new.pdf"), "ok");
   assert.ok(!h.calls.includes("closeModal"));
+});
+
+test("a document-independent dialog (AI settings) survives opening another document", async () => {
+  const h = harness();
+  h.overlay.classList.remove("hidden");
+  h.overlay.dataset.docSeq = "0";
+  h.overlay.dataset.global = "1"; // openModal(..., { global: true })
+  assert.equal(await h.loadDocument("new.pdf"), "ok");
+  assert.ok(!h.calls.includes("closeModal"), "khoá API đang gõ dở không được bị đóng mất");
+  assert.equal(h.overlay._hidden, false);
+});
+
+test("floating annotation editors of the previous document are closed on load", async () => {
+  // Hộp định dạng chữ (fmtbar), ô sửa text box và popup ghi chú gắn vào <body>
+  // chứ không nằm trong trang: dựng lại trang không xoá chúng → chúng treo lơ
+  // lửng trên tài liệu mới, và popup ghi chú còn ghi một bước undo của tài liệu
+  // cũ vào stack undo của tài liệu mới.
+  const h = harness();
+  assert.equal(await h.loadDocument("new.pdf"), "ok");
+  for (const c of ["finishEditing", "closeNotePopup", "closeColorPopover"]) {
+    assert.ok(h.calls.includes(c), c + " phải được gọi khi nạp tài liệu khác");
+  }
+  assert.ok(h.calls.indexOf("finishEditing") < h.calls.indexOf("annotReload"));
 });

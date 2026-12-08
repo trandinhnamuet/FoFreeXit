@@ -21,6 +21,7 @@ function harness() {
   const clicks = {};      // selector -> handler
   const box = {
     innerHTML: "",
+    setAttribute() {},
     querySelector(sel) {
       return { addEventListener: (_ev, fn) => { clicks[sel] = fn; }, focus() {} };
     },

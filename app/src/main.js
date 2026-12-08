@@ -235,6 +235,16 @@ function askPasswordAndDecrypt(path) {
 }
 
 let documentLoadSeq = 0;
+// Chọn nơi lưu là hộp thoại hệ điều hành (JS vẫn chạy phía sau): nếu trong lúc
+// đó một tài liệu khác được nạp (kết quả nền xong, mở từ nơi khác…), thao tác
+// lưu đọc `state.path` SAU hộp thoại sẽ áp dụng lên tài liệu KHÁC với cái người
+// dùng định lưu. Chụp (đường dẫn, lượt nạp) TRƯỚC hộp thoại, kiểm tra SAU nó.
+function docSnap() { return { path: state.path, seq: documentLoadSeq }; }
+function docSnapStale(s) {
+  if (state.path === s.path && documentLoadSeq === s.seq) return false;
+  $("status").textContent = t("shell.docChangedDuringSave");
+  return true;
+}
 // Trả về "ok" | "cancelled" (huỷ nhập mật khẩu / yêu cầu mở file đã cũ)
 // | "missing" (không tìm thấy tệp) | "error".
 async function loadDocument(path) {
@@ -293,6 +303,14 @@ async function loadDocument(path) {
     state.hits = [];
     state.hitIdx = -1;
     state.current = 0;
+    // Ô sửa text box, thanh định dạng và popup ghi chú/màu gắn vào <body> hoặc
+    // lớp trang cũ: dựng lại trang KHÔNG gỡ được chúng → treo lơ lửng trên tài
+    // liệu mới (popup ghi chú còn đẩy một bước undo của tài liệu cũ vào stack
+    // của tài liệu mới). Phải gọi TRƯỚC khi xoá annotSpecs/pages cũ vì
+    // finishEditing còn tra spec và hình học trang của tài liệu cũ.
+    finishEditing();
+    closeNotePopup();
+    closeColorPopover();
     state.annotSpecs = [];
     // Chú thích có sẵn mang id theo VỊ TRÍ ("x:<trang>:<chỉ số>") nên id cũ vẫn
     // khớp một chú thích THẬT của tài liệu mới: không xoá thì tài liệu vừa mở
@@ -312,7 +330,10 @@ async function loadDocument(path) {
     // cũ và nút Lưu của nó tự im lặng bỏ qua → đóng hẳn thay vì để treo trên
     // tài liệu mới. Hộp thoại mở TRONG chính lượt nạp này (hỏi mật khẩu) có
     // cùng docSeq nên không bị đụng tới.
+    // Trừ hộp thoại không gắn với tài liệu nào (dataset.global: Cài đặt AI…) —
+    // đóng nó là mất khoá API người dùng đang gõ dở mà chẳng có lý do.
     if (!$("modalOverlay").classList.contains("hidden") &&
+        $("modalOverlay").dataset.global !== "1" &&
         Number($("modalOverlay").dataset.docSeq) !== seq) closeModal();
     $("searchBox").value = "";
     $("searchCount").textContent = "—";
@@ -2051,7 +2072,7 @@ function flushModalDismiss() {
   modalDismiss = null;
   if (fn) { try { fn(); } catch (e) { console.error(e); } }
 }
-function openModal(title, bodyHtml) {
+function openModal(title, bodyHtml, opts) {
   flushModalDismiss(); // hộp thoại cũ (nếu có) coi như bị huỷ
   // Nút/ô đang có focus lúc MỞ hộp thoại đầu tiên: đóng xong trả focus về đó
   // (hộp thoại thứ 2 đè lên hộp thoại thứ 1 thì vẫn giữ nút gốc).
@@ -2059,11 +2080,23 @@ function openModal(title, bodyHtml) {
     const a = document.activeElement;
     modalOpener = a && a !== document.body ? a : null;
   }
-  $("modalBox").innerHTML = `<h3>${title}</h3>${bodyHtml}`;
-  applyIcons($("modalBox"));
+  const mb = $("modalBox");
+  mb.innerHTML = `<h3 id="modalTitle">${title}</h3>${bodyHtml}`;
+  // Trình đọc màn hình phải biết đây là hộp thoại modal (không đọc trang phía
+  // sau); tabindex=-1 để trap focus có chỗ đặt focus khi hộp thoại không có
+  // điều khiển nào (vd. chỉ có chữ).
+  mb.setAttribute("role", "dialog");
+  mb.setAttribute("aria-modal", "true");
+  mb.setAttribute("aria-labelledby", "modalTitle");
+  mb.setAttribute("tabindex", "-1");
+  applyIcons(mb);
   // Hộp thoại thuộc về TÀI LIỆU nào: mở tài liệu khác → nội dung trong hộp
-  // thoại đã cũ, loadDocument đóng nó đi (xem loadDocument).
+  // thoại đã cũ, loadDocument đóng nó đi (xem loadDocument). Hộp thoại không
+  // gắn với tài liệu (vd. Cài đặt AI: khoá API người dùng vừa gõ) đánh dấu
+  // opts.global → mở tài liệu khác KHÔNG được đóng nó (mất nội dung đang gõ).
   $("modalOverlay").dataset.docSeq = String(documentLoadSeq);
+  if (opts && opts.global) $("modalOverlay").dataset.global = "1";
+  else delete $("modalOverlay").dataset.global;
   $("modalOverlay").classList.remove("hidden");
   // Focus vào ô nhập đầu tiên (hoặc nút chính) để dùng bàn phím ngay.
   setTimeout(() => {
@@ -2071,6 +2104,30 @@ function openModal(title, bodyHtml) {
     if (f) f.focus();
   }, 0);
   return $("modalBox");
+}
+// Bẫy focus: Tab / Shift+Tab chỉ xoay vòng TRONG hộp thoại. Trước đây Tab ở
+// nút cuối nhảy ra thanh công cụ / tài liệu phía sau — Enter/Space ở đó vẫn
+// kích hoạt nút (xoá, lưu…) khi người dùng đang nhìn một hộp thoại khác.
+const MODAL_FOCUSABLE = 'a[href], button, input:not([type=hidden]), select, textarea, [tabindex]:not([tabindex="-1"])';
+function trapModalTab(e) {
+  if (e.key !== "Tab" || $("modalOverlay").classList.contains("hidden")) return;
+  const box = $("modalBox");
+  // Bỏ điều khiển bị khoá / nằm trong tab đang ẩn (getClientRects rỗng) —
+  // nếu không, "điều khiển cuối" có thể là thứ không thể focus và bẫy hỏng.
+  const items = Array.from(box.querySelectorAll(MODAL_FOCUSABLE)).filter((el) =>
+    !el.disabled && !el.hidden && (typeof el.getClientRects !== "function" || el.getClientRects().length > 0));
+  if (!items.length) { e.preventDefault(); box.focus(); return; }
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement;
+  if (!box.contains(active) || active === box) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  } else if (e.shiftKey && active === first) {
+    e.preventDefault(); last.focus();
+  } else if (!e.shiftKey && active === last) {
+    e.preventDefault(); first.focus();
+  }
 }
 function closeModal() {
   $("modalOverlay").classList.add("hidden");
@@ -2090,7 +2147,7 @@ function closeModal() {
 function confirmModal(title, message, okLabel) {
   return new Promise((resolve) => {
     const box = openModal(escapeHtml(title), `
-      <p>${escapeHtml(message)}</p>
+      <p style="white-space:pre-line">${escapeHtml(message)}</p>
       <div class="foot"><button id="cfmCancel">${t("common.cancel")}</button><button id="cfmOk" class="primary">${escapeHtml(okLabel || t("common.ok"))}</button></div>
     `);
     const done = (v) => { modalDismiss = null; closeModal(); resolve(v); };
@@ -2347,8 +2404,9 @@ function orgRotateSelected(delta) {
 }
 
 async function orgSaveChanges() {
+  const snap = docSnap();
   const out = await invoke("pick_save_pdf");
-  if (!out) return;
+  if (!out || docSnapStale(snap)) return;
   try {
     await invoke("organize_apply", { mainInput: state.path, plan: state.pagePlan, output: out, password: null });
     $("status").textContent = t("org.savedTo", { name: shortName(out) });
@@ -2480,8 +2538,9 @@ function openExtractDialog() {
   `);
   box.querySelector("#extCancel").addEventListener("click", closeModal);
   box.querySelector("#extOk").addEventListener("click", async () => {
+    const snap = docSnap();
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || docSnapStale(snap)) return;
     const indices = Array.from(state.orgSelected).sort((a, b) => a - b);
     const plan = indices.map((i) => state.pagePlan[i]);
     try {
@@ -4148,8 +4207,9 @@ function discardEdits() {
 }
 
 async function saveEdits() {
+  const snap = docSnap();
   const out = await invoke("pick_save_pdf");
-  if (!out) return;
+  if (!out || docSnapStale(snap)) return;
   try {
     // editBase đã gồm mọi thay đổi của trang đang sửa; ghi ra output (ops rỗng = sao chép/lưu lại).
     await invoke("edit_apply", { input: state.editBase, page: state.editPage, ops: [], output: out, password: null });
@@ -4352,8 +4412,9 @@ function openCreateFieldDialog() {
       ? box.querySelector("#nfOpts").value.split(",").map((s) => s.trim()).filter(Boolean)
       : [];
     const field = { name, kind, pageIndex: page, rect: [x, y, x + w, y + h], value: "", options };
+    const snap = docSnap();
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || docSnapStale(snap)) return;
     try {
       await invoke("form_create", { input: state.path, fields: [field], output: out });
       closeModal();
@@ -4366,8 +4427,9 @@ function openCreateFieldDialog() {
 }
 
 async function flattenFormAction() {
+  const snap = docSnap();
   const out = await invoke("pick_save_pdf");
-  if (!out) return;
+  if (!out || docSnapStale(snap)) return;
   try {
     await invoke("form_flatten", { input: state.path, output: out, password: null });
     $("status").textContent = t("form.flattenDone", { file: shortName(out) });
@@ -4393,10 +4455,11 @@ async function exportFormData(kind) {
 }
 
 async function importFormFdf() {
+  const snap = docSnap();
   const fdf = await invoke("pick_fdf");
-  if (!fdf) return;
+  if (!fdf || docSnapStale(snap)) return;
   const out = await invoke("pick_save_pdf");
-  if (!out) return;
+  if (!out || docSnapStale(snap)) return;
   try {
     const n = await invoke("form_import_fdf", { input: state.path, fdf, output: out });
     $("status").textContent = t("form.importDone", { n, file: shortName(out) });
@@ -4433,8 +4496,9 @@ function clearRedactMarks() {
 // Áp dụng redact: XOÁ THẬT nội dung trong các vùng đã đánh dấu → file mới.
 async function applyRedactions() {
   if (!state.redactMarks.length) return;
+  const snap = docSnap();
   const out = await invoke("pick_save_pdf");
-  if (!out) return;
+  if (!out || docSnapStale(snap)) return;
   // Gom theo trang: [{page, rects: [[l,b,r,t], ...], whole}] — whole = che nguyên trang.
   const byPage = new Map();
   for (const m of state.redactMarks) {
@@ -4484,8 +4548,9 @@ function openEncryptDialog() {
     const err = box.querySelector("#secEncErr");
     if (!p1) { err.textContent = t("sec.errPwEmpty"); return; }
     if (p1 !== p2) { err.textContent = t("sec.errPwMismatch"); return; }
+    const snap = docSnap();
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || docSnapStale(snap)) return;
     try {
       await invoke("security_encrypt", {
         input: state.path,
@@ -4535,8 +4600,9 @@ function openDecryptDialog() {
 }
 
 async function stripMetadataAction() {
+  const snap = docSnap();
   const out = await invoke("pick_save_pdf");
-  if (!out) return;
+  if (!out || docSnapStale(snap)) return;
   try {
     await invoke("security_strip_metadata", { input: state.path, output: out });
     $("status").textContent = t("sec.stripDone", { file: shortName(out) });
@@ -4547,8 +4613,9 @@ async function stripMetadataAction() {
 }
 
 async function optimizeSaveAction() {
+  const snap = docSnap();
   const out = await invoke("pick_save_pdf");
-  if (!out) return;
+  if (!out || docSnapStale(snap)) return;
   try {
     await invoke("security_optimize", { input: state.path, output: out });
     $("status").textContent = t("sec.optimizeDone", { file: shortName(out) });
@@ -4610,8 +4677,9 @@ function openSignDialog() {
     const err = box.querySelector("#sgErr");
     if (!name) { err.textContent = t("sig.errSignerEmpty"); return; }
     if (!idPath) { err.textContent = t("sig.errNoId"); return; }
+    const snap = docSnap();
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || docSnapStale(snap)) return;
     try {
       await invoke("sig_sign", { input: state.path, idPem: idPath, reason, signerName: name, output: out });
       closeModal();
@@ -4671,14 +4739,22 @@ new MutationObserver(() => {
 // Kéo-thả file PDF từ File Explorer vào cửa sổ → mở luôn (chuẩn desktop app).
 // Tauri v2 bắn sự kiện drag-drop toàn cửa sổ với danh sách đường dẫn thật.
 if (window.__TAURI__.event) {
-  window.__TAURI__.event.listen("tauri://drag-drop", (e) => {
+  window.__TAURI__.event.listen("tauri://drag-drop", async (e) => {
     const paths = (e.payload && e.payload.paths) || [];
     const pdf = paths.find((p) => /\.pdf$/i.test(p));
     if (!pdf) {
       if (paths.length) $("status").textContent = t("ev.onlyPdf");
       return;
     }
-    if (window.Shell && Shell.confirmDiscardChanges && !Shell.confirmDiscardChanges()) return;
+    // Đang có hộp thoại (có thể là ô người dùng đang gõ dở: khoá API, mật
+    // khẩu…): mở tài liệu mới sẽ đóng / thay nó và mất nội dung đang gõ. Thả
+    // tệp là thao tác hệ điều hành, không có hộp thoại nào của app đứng chặn
+    // → từ chối nhẹ nhàng, người dùng đóng hộp thoại rồi thả lại.
+    if (!$("modalOverlay").classList.contains("hidden")) {
+      $("status").textContent = t("shell.dropBlockedByDialog");
+      return;
+    }
+    if (window.Shell && Shell.confirmDiscardChanges && !(await Shell.confirmDiscardChanges())) return;
     if (state.editMode) exitEditMode();
     if (state.organizeMode) exitOrganizeMode();
     loadDocument(pdf);
@@ -4807,6 +4883,8 @@ $("orgSave").addEventListener("click", orgSaveChanges);
 $("modalOverlay").addEventListener("click", (e) => {
   if (e.target.id === "modalOverlay") closeModal();
 });
+// Capture: chạy trước mọi handler Tab khác trong trang.
+window.addEventListener("keydown", trapModalTab, true);
 
 // OCR & Chuyển đổi (Phase 7)
 $("convModeBtn").addEventListener("click", toggleConvMode);

@@ -1384,6 +1384,10 @@
   window.addEventListener("mouseup", onUp);
   window.addEventListener("keydown", (e) => {
     if (!X.draft || !POLY_TOOLS.includes(X.draft.kind)) return;
+    // Bấm sang ô Tìm kiếm / ô số trang giữa lúc vẽ: Enter, Backspace, Delete là
+    // của ô nhập (xoá chữ, chạy tìm kiếm), không phải của hình đang vẽ.
+    const tg = e.target;
+    if (tg && (tg.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(tg.tagName))) return;
     if (e.key === "Enter") { e.preventDefault(); e.stopImmediatePropagation(); finishPoly(); }
     else if (e.key === "Backspace" || e.key === "Delete") {
       e.preventDefault();

@@ -519,7 +519,10 @@
       const open = await confirmModal(t("cmp.exportedTitle"), t("cmp.exportedAsk", { name: shortName(out) }), t("cmp.openReport"));
       if (!current()) return;
       if (open) {
-        if (window.Shell && Shell.confirmDiscardChanges && !Shell.confirmDiscardChanges()) return;
+        // Hỏi bỏ thay đổi chưa lưu là hộp thoại không đồng bộ: trong lúc chờ,
+        // người dùng có thể đóng so sánh / mở tài liệu khác → kiểm tra lại.
+        if (window.Shell && Shell.confirmDiscardChanges && !(await Shell.confirmDiscardChanges())) return;
+        if (!current()) return;
         closeStage();
         await loadDocument(out);
       }

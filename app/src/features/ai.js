@@ -371,7 +371,7 @@
         ${s.configured ? `<button type="button" id="aiRemoveKey">${t("ai.set.remove")}</button>` : ""}
         <button type="button" id="aiSetCancel">${t("common.cancel")}</button>
         <button type="button" id="aiSetSave" class="primary">${t("common.save")}</button>
-      </div>`);
+      </div>`, { global: true }); // không thuộc tài liệu nào: mở tệp khác không được đóng nó
     const keyIn = box.querySelector("#aiKeyInput");
     const msg = box.querySelector("#aiTestMsg");
     const err = box.querySelector("#aiSetErr");
@@ -642,7 +642,8 @@
   async function confirmAndPick(title, message, okLabel, pick, loads, source) {
     if (!sourceCurrent(source)) return null;
     if (!(await confirmModal(title, message, okLabel)) || !sourceCurrent(source)) return null;
-    if (loads && window.Shell && !Shell.confirmDiscardChanges()) return null;
+    if (loads && window.Shell && !(await Shell.confirmDiscardChanges())) return null;
+    if (loads && !sourceCurrent(source)) return null; // đổi tài liệu trong lúc hộp xác nhận mở
     const out = pick && pick.ext
       ? await invoke("pick_save_as", { ext: pick.ext, name: pick.name })
       : pick === "dir" ? await invoke("pick_dir") : await invoke("pick_save_pdf");

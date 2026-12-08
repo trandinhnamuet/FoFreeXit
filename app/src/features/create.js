@@ -48,7 +48,7 @@
   // Mở kết quả vừa tạo (hỏi trước nếu tài liệu đang mở còn thay đổi chưa lưu).
   async function openResult(path, msg) {
     say(msg);
-    if (window.Shell && Shell.confirmDiscardChanges && !Shell.confirmDiscardChanges()) return;
+    if (window.Shell && Shell.confirmDiscardChanges && !(await Shell.confirmDiscardChanges())) return;
     if (await loadDocument(path) !== "ok") return;
     $("status").textContent = msg;
     clearHint();

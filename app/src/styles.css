@@ -582,6 +582,8 @@ select.zoom { height: 28px; width: 96px; padding: 2px 6px; text-align: center; f
   animation: modalIn 180ms var(--ease);
 }
 @keyframes modalIn { from { opacity: 0; transform: translateY(8px) scale(.985); } to { opacity: 1; transform: none; } }
+/* tabindex=-1 để bẫy focus có chỗ đặt focus; không vẽ viền khi bấm vào chỗ trống. */
+.modal-box:focus { outline: none; }
 .modal-box h3 { margin: 0 0 14px; font-size: 16px; font-weight: 600; }
 .modal-box p { line-height: 1.5; color: var(--text-2); }
 .modal-box label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }

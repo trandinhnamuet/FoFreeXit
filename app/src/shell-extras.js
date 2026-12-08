@@ -151,7 +151,7 @@ I18N.add("en", {
     e.stopPropagation();
     Shell.closeMenus();
     // Còn thay đổi chưa lưu → hỏi trước khi mở tệp khác.
-    if (!Shell.confirmDiscardChanges()) return;
+    if (!(await Shell.confirmDiscardChanges())) return;
     const path = it.dataset.path;
     const prev = lastLoaded;
     lastLoaded = null;

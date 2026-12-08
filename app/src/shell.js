@@ -36,9 +36,13 @@
     return state.editMode &&
       (state.editUndo.length > 0 || (state.editPending || 0) > 0 || (state.editBase && state.editBase !== state.path));
   }
-  // true = được phép bỏ chế độ sửa (không có gì chưa lưu, hoặc người dùng đồng ý bỏ).
+  // Promise<boolean>: true = được phép bỏ chế độ sửa (không có gì chưa lưu,
+  // hoặc người dùng đồng ý bỏ). Dùng hộp thoại của ứng dụng (confirmModal) thay
+  // cho confirm() gốc — confirm() chặn cả WebView (E2E treo) và lệch tông giao
+  // diện; Esc / bấm nền trong confirmModal = Huỷ nên không bao giờ treo.
   function confirmDiscardEdits() {
-    return !editDirty() || confirm(t("shell.confirmLeaveEdit"));
+    if (!editDirty()) return Promise.resolve(true);
+    return confirmModal(t("shell.discardTitle"), t("shell.confirmLeaveEdit"), t("shell.discardOk"));
   }
 
   // Thay đổi CHƯA LƯU của tài liệu đang mở mà việc mở tệp khác / đóng cửa sổ
@@ -60,16 +64,32 @@
     if (window.FormX && FormX.dirtyCount()) parts.push(t("fx.dirty", { n: FormX.dirtyCount() }));
     return parts;
   }
-  // true = không có gì chưa lưu, hoặc người dùng đồng ý bỏ (một hộp xác nhận duy nhất).
+  // Promise<boolean>: true = không có gì chưa lưu, hoặc người dùng đồng ý bỏ
+  // (một hộp xác nhận duy nhất). MỌI người gọi phải `await` — Promise luôn
+  // "truthy" nên `if (!Shell.confirmDiscardChanges())` sẽ không bao giờ chặn.
   function confirmDiscardChanges() {
     const parts = dirtyParts();
-    return !parts.length || confirm(t("shell.confirmDiscard", { list: parts.map((p) => "• " + p).join("\n") }));
+    if (!parts.length) return Promise.resolve(true);
+    return confirmModal(t("shell.discardTitle"),
+      t("shell.confirmDiscard", { list: parts.map((p) => "• " + p).join("\n") }), t("shell.discardOk"));
   }
 
   function setTab(tab) {
     if (routing) return;
     const want = MODE_OF[tab] || null;
-    if (state.editMode && want !== "editMode" && !confirmDiscardEdits()) { syncTabs(); return; }
+    if (state.editMode && want !== "editMode" && editDirty()) {
+      // Hỏi bằng hộp thoại không đồng bộ: giữ nguyên tab cũ cho tới khi người
+      // dùng trả lời. Trả lời xong mới tính lại từ state hiện tại (chế độ có
+      // thể đã đổi trong lúc hộp thoại mở).
+      syncTabs();
+      confirmDiscardEdits().then((ok) => { if (ok) applyTab(tab); else syncTabs(); });
+      return;
+    }
+    applyTab(tab);
+  }
+  function applyTab(tab) {
+    if (routing) return;
+    const want = MODE_OF[tab] || null;
     routing = true;
     try {
       for (const m of Object.keys(TOGGLE_OF)) if (m !== want && state[m]) $(TOGGLE_OF[m]).click();
@@ -180,7 +200,10 @@
     let closing = false;
     appWin.listen(EV, async () => {
       if (closing) return;
-      if (!confirmDiscardChanges()) return; // đã bị Rust chặn → cửa sổ ở lại
+      // Hộp thoại không chặn luồng nữa: bấm X lần thứ hai khi đang hỏi chỉ thay
+      // hộp xác nhận cũ (cũ = Huỷ) chứ không đóng chồng.
+      if (!(await confirmDiscardChanges())) return; // đã bị Rust chặn → cửa sổ ở lại
+      if (closing) return;
       closing = true;
       // Bản giải mã/sửa tạm của tài liệu đang mở (bản RÕ của tệp có mật khẩu).
       if (state.tempPath) {
@@ -384,8 +407,20 @@
   // của main.js), mở xong thì thoát chế độ sửa (editBase còn trỏ tệp cũ).
   // Cùng kiểu guard cho Gộp PDF / Nén (mở tệp kết quả) — bắt cả khi bấm trực
   // tiếp lẫn qua nút ủy quyền (proxy gọi target.click()).
+  // Hộp xác nhận là không đồng bộ nhưng guard capture phải chặn click NGAY
+  // (trước openFile của main.js): chặn → hỏi → đồng ý thì bắn lại đúng click
+  // đó, lần này bỏ qua guard.
+  let guardBypass = false;
   function guardLoad(e) {
-    if (!confirmDiscardChanges()) { e.stopImmediatePropagation(); e.preventDefault(); }
+    if (guardBypass || !dirtyParts().length) return;
+    e.stopImmediatePropagation();
+    e.preventDefault();
+    const target = e.currentTarget;
+    confirmDiscardChanges().then((ok) => {
+      if (!ok || !target || target.disabled) return;
+      guardBypass = true;
+      try { target.click(); } finally { guardBypass = false; }
+    });
   }
   $("openBtn").addEventListener("click", guardLoad, true);
   for (const id of LOADS_DOC) $(id).addEventListener("click", guardLoad, true);
