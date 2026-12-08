@@ -954,7 +954,9 @@
 
   // ---------------------------------------------------------------- dịch
   async function openTranslate() {
+    const source = docSource();
     if (!AI.settings) await loadSettings();
+    if (!sourceCurrent(source)) return;
     if (!ensureReady()) return;
     const sel = currentSelection() || AI.lastSel;
     const def = (AI.settings.language === "en" || I18N.lang === "en") ? "vi" : "en";
@@ -971,6 +973,7 @@
       <div class="foot"><button id="aiTrCancel">${t("common.cancel")}</button><button id="aiTrOk" class="primary">${t("ai.tr.go")}</button></div>`);
     box.querySelector("#aiTrCancel").addEventListener("click", closeModal);
     box.querySelector("#aiTrOk").addEventListener("click", async () => {
+      if (!sourceCurrent(source)) { closeModal(); return; }
       const lang = box.querySelector("#aiTrLang").value;
       const scope = (box.querySelector("input[name=aiTrScope]:checked") || {}).value;
       closeModal();
@@ -980,11 +983,13 @@
         send(`Translate the following text into ${target}. Preserve meaning, tone, numbers and formatting. Return only the translation.\n\n<text>\n${sel.text}\n</text>`,
           t("ai.tr.userSel", { lang: langLabel }), { noDocs: true, toolChoice: "none", copyLast: true });
       } else if (scope === "page") {
+        const page = state.current;
         try {
-          const txt = await invoke("page_text", { path: state.path, page: state.current });
+          const txt = await invoke("page_text", { path: source.path, page });
+          if (!sourceCurrent(source) || state.current !== page) return;
           if (!txt.trim()) { addNote(t("ai.tr.emptyPage")); openPanel(true); return; }
-          send(`Translate page ${state.current + 1} of the document into ${target}. Preserve meaning, numbers, headings and list structure (use Markdown). Return only the translation.\n\n<page>\n${txt}\n</page>`,
-            t("ai.tr.userPage", { lang: langLabel, n: state.current + 1 }), { noDocs: true, toolChoice: "none", exportable: true, copyLast: true });
+          send(`Translate page ${page + 1} of the document into ${target}. Preserve meaning, numbers, headings and list structure (use Markdown). Return only the translation.\n\n<page>\n${txt}\n</page>`,
+            t("ai.tr.userPage", { lang: langLabel, n: page + 1 }), { noDocs: true, toolChoice: "none", exportable: true, copyLast: true });
         } catch (e) { $("status").textContent = t("ai.err.generic", { e }); }
       } else if (scope === "doc") {
         translateDocument(target, langLabel);
@@ -996,13 +1001,15 @@
   /// độc lập (không nhồi vào hội thoại), stream vào cùng một bong bóng.
   async function translateDocument(target, langLabel) {
     if (!ensureReady() || AI.busy) return;
+    const source = docSource();
     openPanel(true);
     addUserBubble(t("ai.tr.userDoc", { lang: langLabel, name: docName() }));
     const b = addAssistantBubble();
     setBusy(true);
     b.status(t("ai.status.reading"));
     try {
-      const pages = await invoke("ai_doc_pages", { path: state.path });
+      const pages = await invoke("ai_doc_pages", { path: source.path });
+      if (!sourceCurrent(source)) return;
       const groups = [];
       let cur = [], size = 0;
       pages.forEach((p, i) => {
@@ -1012,13 +1019,15 @@
       if (cur.length) groups.push(cur);
       if (!pages.some((p) => p.trim())) { b.error(t("ai.tr.noText")); return; }
       for (let g = 0; g < groups.length; g++) {
+        if (!sourceCurrent(source)) return;
         const idx = groups[g];
         const body = idx.map((i) => `[Trang ${i + 1}]\n${pages[i] || ""}`).join("\n\n");
         b.status(t("ai.tr.progress", { done: g + 1, total: groups.length }));
         const res = await aiRequest({
           messages: [{ role: "user", content: `Translate these pages of a document into ${target}. Keep every page marker like [Trang 3] unchanged on its own line, preserve numbers, names, headings and list structure (use Markdown), and do not add commentary. Pages with no text: keep only the marker.\n\n<pages>\n${body}\n</pages>` }],
           docs: [], docStrategy: "none", toolChoice: "none",
-        }, { onDelta: (s) => { b.status(null); b.append(s); }, onStatus: () => {} });
+        }, { onDelta: (s) => { if (sourceCurrent(source)) { b.status(null); b.append(s); } }, onStatus: () => {} });
+        if (!sourceCurrent(source)) return;
         if (res.stopReason === "refusal") b.append(`\n\n[Trang ${idx[0] + 1}] (…)\n`);
         b.newSegment();
       }
@@ -1158,11 +1167,12 @@
   }
   async function ttsReadPage(gen, page, continueAfter) {
     if (gen !== TTS.gen) return;
+    const source = docSource();
     TTS.page = page;
     ttsUi();
     let txt = "";
-    try { txt = await invoke("page_text", { path: state.path, page }); } catch (_) {}
-    if (gen !== TTS.gen) return;
+    try { txt = await invoke("page_text", { path: source.path, page }); } catch (_) {}
+    if (gen !== TTS.gen || !sourceCurrent(source)) return;
     const next = () => {
       if (continueAfter && page + 1 < state.pages.length) { goToPage(page + 1); ttsReadPage(gen, page + 1, true); }
       else ttsStop();
@@ -1295,6 +1305,7 @@
 
   // Tài liệu mới → hội thoại mới (trừ khi chính AI vừa mở tệp kết quả của tool).
   document.addEventListener("docloaded", (e) => {
+    if (TTS.speaking) ttsStop();
     const name = e.detail && e.detail.path ? shortName(e.detail.path) : null;
     const prev = AI.docLabel;
     AI.docLabel = name;
