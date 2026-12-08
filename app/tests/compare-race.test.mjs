@@ -108,3 +108,37 @@ test("a report picker from a closed comparison cannot export a later result", as
   await exporting;
   assert.deepEqual(calls, ["pick_save_as"]);
 });
+
+test("report export keeps comparison busy until the report finishes", async () => {
+  const cmp = { runSeq: 1, running: false, exporting: false, res: {}, oldPath: "old.pdf", newPath: "new.pdf" };
+  let finishReport;
+  const nodes = new Map();
+  const context = {
+    cmp,
+    stage: { classList: { contains: () => false } },
+    $: (id) => {
+      if (!nodes.has(id)) nodes.set(id, { disabled: false, textContent: "" });
+      return nodes.get(id);
+    },
+    t: (key) => key,
+    kindLabel: (key) => key,
+    shortName: String,
+    I18N: { lang: "en" },
+    invoke: (name) => {
+      if (name === "pick_save_as") return Promise.resolve("report.pdf");
+      if (name === "compare_export_report") return new Promise((resolve) => { finishReport = resolve; });
+      assert.fail(`unexpected command ${name}`);
+    },
+    confirmModal: async () => false,
+  };
+  runInNewContext(section("  async function exportReport() {", "  // ---------------- Sự kiện"), context);
+  const exporting = context.exportReport();
+  await new Promise(setImmediate);
+  assert.equal(typeof finishReport, "function");
+  assert.equal(cmp.exporting, true);
+  assert.equal(nodes.get("cmpExport").disabled, true);
+  finishReport({ annotations: 0 });
+  await exporting;
+  assert.equal(cmp.exporting, false);
+  assert.equal(nodes.get("cmpExport").disabled, false);
+});

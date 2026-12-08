@@ -16,6 +16,7 @@
     gen: 0,           // thế hệ bố cục (đổi zoom/kích thước → render lại)
     obs: null, queue: [], active: 0,
     running: false,
+    exporting: false,
     runSeq: 0,
     lastOpts: null,
   };
@@ -39,7 +40,7 @@
   }
 
   function openDialog(prefill) {
-    if (cmp.running) return;
+    if (cmp.running || cmp.exporting) return;
     const prefs = Object.assign({ mode: "both", ignoreCase: false, ignoreWhitespace: true, ignorePunctuation: false, dpi: 72 }, loadPrefs());
     const files = {
       old: { path: (prefill && prefill.oldPath) || state.path || null, count: null },
@@ -492,7 +493,7 @@
   // ---------------- Xuất báo cáo ----------------
 
   async function exportReport() {
-    if (!cmp.res || cmp.running) return;
+    if (!cmp.res || cmp.running || cmp.exporting) return;
     const runSeq = cmp.runSeq;
     const current = () => cmp.runSeq === runSeq && !stage.classList.contains("hidden") && !!cmp.res && !cmp.running;
     const base = shortName(cmp.newPath).replace(/\.pdf$/i, "");
@@ -509,6 +510,7 @@
       more: L("more"), noDiff: L("noDiff"), author: L("author"),
     };
     $("cmpExport").disabled = true;
+    cmp.exporting = true;
     $("status").textContent = t("cmp.exporting");
     try {
       const st = await invoke("compare_export_report", { output: out, oldName: shortName(cmp.oldPath), newName: shortName(cmp.newPath), labels });
@@ -524,6 +526,7 @@
     } catch (e) {
       if (current()) $("status").textContent = t("cmp.errExport", { e });
     } finally {
+      cmp.exporting = false;
       if (current()) $("cmpExport").disabled = false;
     }
   }
