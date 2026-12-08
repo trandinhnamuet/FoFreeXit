@@ -146,6 +146,9 @@ pub fn editx_extract_image(
     output: String,
     password: Option<String>,
 ) -> Result<[u32; 2], String> {
+    crate::check_output_path(&output)?;
+    // Ghi PNG đè lên chính tệp PDF nguồn thì tài liệu mất sạch.
+    crate::check_distinct(&path, &output)?;
     let pdfium = crate::pdfium()?;
     let (w, h) = ff_engine::extract_image(
         &pdfium,

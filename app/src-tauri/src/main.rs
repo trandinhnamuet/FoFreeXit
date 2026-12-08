@@ -100,6 +100,126 @@ pub(crate) fn pdfium() -> Result<PdfiumGuard, String> {
     Ok(PdfiumGuard { pdfium, _lock: lock })
 }
 
+// ---- Kiểm tra tham số đến từ UI / tự động hoá ----
+
+/// Bề rộng render tối đa (px). KHÔNG phải giới hạn thẩm mỹ: engine đặt chiều
+/// cao tối đa bằng `width as i32 * 4` (crates/ff-engine/src/render.rs:82) nên
+/// `width` ≥ 2^29 làm phép nhân TRÀN i32 → luồng render panic. Với các lệnh
+/// `#[tauri::command(async)]` panic đó KHÔNG được trả về frontend: lời gọi
+/// treo vĩnh viễn (trang không bao giờ hiện). 50_000px đã lớn hơn mọi nhu cầu
+/// thật (A4 ở zoom 5× trên màn 2× DPI ≈ 8_200px).
+pub(crate) const MAX_RENDER_WIDTH: u32 = 50_000;
+
+/// Bề rộng render hợp lệ (mọi lệnh nhận `width` từ frontend đều phải gọi).
+pub(crate) fn check_render_width(width: u32) -> Result<(), String> {
+    if width == 0 {
+        return Err("bề rộng render phải lớn hơn 0".into());
+    }
+    if width > MAX_RENDER_WIDTH {
+        return Err(format!("bề rộng render tối đa là {MAX_RENDER_WIDTH}px (nhận {width}px)"));
+    }
+    Ok(())
+}
+
+/// Đường dẫn TỆP ghi ra: kiểm tra trước khi chạy việc nặng, để người dùng thấy
+/// thông báo rõ ràng thay cho lỗi hệ điều hành thô bằng tiếng Anh
+/// ("The system cannot find the path specified. (os error 3)", "Access is
+/// denied. (os error 5)"…) sau khi đã chờ xử lý xong.
+pub(crate) fn check_output_path(output: &str) -> Result<(), String> {
+    if output.trim().is_empty() {
+        return Err("chưa chọn nơi lưu".into());
+    }
+    let p = std::path::Path::new(output);
+    if p.is_dir() {
+        return Err(format!("nơi lưu là một thư mục, không phải tệp: {output}"));
+    }
+    match p.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() && !dir.is_dir() => {
+            Err(format!("thư mục lưu không tồn tại: {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Như [check_output_path] nhưng TỪ CHỐI ghi đè tệp đã có mang phần mở rộng
+/// KHÁC loại sắp ghi — tạo Digital ID (.pem/.pfx) chọn nhầm tệp .pdf của người
+/// dùng sẽ phá huỷ tài liệu đó mà vẫn báo thành công. Ghi đè đúng loại (tạo lại
+/// Digital ID cũ) vẫn cho phép.
+pub(crate) fn check_output_new_kind(output: &str, exts: &[&str]) -> Result<(), String> {
+    check_output_path(output)?;
+    let p = std::path::Path::new(output);
+    if !p.is_file() {
+        return Ok(());
+    }
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if exts.iter().any(|e| *e == ext) {
+        return Ok(());
+    }
+    Err(format!(
+        "tệp đã tồn tại và không phải định dạng {} — chọn tên khác để không ghi đè nhầm: {output}",
+        exts.join("/")
+    ))
+}
+
+/// Đường dẫn THƯ MỤC ghi ra (tách tệp, xử lý lô, đánh số Bates…).
+pub(crate) fn check_output_dir(dir: &str) -> Result<(), String> {
+    if dir.trim().is_empty() {
+        return Err("chưa chọn thư mục lưu".into());
+    }
+    let p = std::path::Path::new(dir);
+    if p.is_file() {
+        return Err(format!("nơi lưu là một tệp, không phải thư mục: {dir}"));
+    }
+    if !p.is_dir() {
+        return Err(format!("thư mục lưu không tồn tại: {dir}"));
+    }
+    Ok(())
+}
+
+/// Thư mục ghi ra cho các lệnh TỰ TẠO thư mục khi chưa có (xuất ảnh,
+/// LibreOffice): chỉ chặn trường hợp đường dẫn đó đang là một TỆP — nếu không
+/// lệnh chạy xong mới báo "Cannot create a file when that file already exists.
+/// (os error 183)".
+pub(crate) fn check_output_dir_creatable(dir: &str) -> Result<(), String> {
+    if dir.trim().is_empty() {
+        return Err("chưa chọn thư mục lưu".into());
+    }
+    if std::path::Path::new(dir).is_file() {
+        return Err(format!("nơi lưu là một tệp, không phải thư mục: {dir}"));
+    }
+    Ok(())
+}
+
+/// Mẩu tên tệp do người dùng nhập (tiền tố khi tách tệp, hậu tố xử lý lô…).
+/// Nó được GHÉP vào tên tệp rồi join với thư mục đích, nên dấu phân cách thư
+/// mục hay ổ đĩa trong đó làm tệp kết quả rơi RA NGOÀI thư mục đã chọn và có
+/// thể đè tệp bất kỳ của người dùng (vd hậu tố "/../../x").
+pub(crate) fn check_name_part(label: &str, name: &str) -> Result<(), String> {
+    match name.chars().find(|c| "/\\:<>\"|?*".contains(*c) || c.is_control()) {
+        Some(c) => Err(format!("{label} chứa ký tự không dùng được cho tên tệp: {c:?}")),
+        None => Ok(()),
+    }
+}
+
+/// Lệnh qpdf (tối ưu / mã hoá / gỡ mật khẩu) KHÔNG ghi đè được tệp nguồn: qpdf
+/// từ chối và in ra trang trợ giúp, lọt tới người dùng thành thông báo vô
+/// nghĩa ("qpdf lỗi: qpdf --help general help and a topic list").
+pub(crate) fn check_distinct(input: &str, output: &str) -> Result<(), String> {
+    let same = std::path::Path::new(input) == std::path::Path::new(output)
+        || match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+    if same {
+        Err("tệp nguồn và tệp đích phải khác nhau — hãy chọn tên tệp khác".into())
+    } else {
+        Ok(())
+    }
+}
+
 // ---- Kiểu dữ liệu trả về frontend ----
 
 #[derive(Serialize)]
@@ -193,6 +313,7 @@ fn open_document(path: String) -> Result<DocMeta, String> {
 /// Render một trang ra data URL PNG với chiều rộng `width` px.
 #[tauri::command(async)]
 fn render_page(path: String, page: u16, width: u32) -> Result<String, String> {
+    check_render_width(width)?;
     let pdfium = pdfium()?;
     let p = PathBuf::from(&path);
     let rendered =
@@ -361,6 +482,7 @@ fn apply_annotations(
     specs: Vec<AnnotSpecDto>,
 ) -> Result<(), String> {
     use ff_engine::{AnnotKind, AnnotSpec, Rect};
+    check_output_path(&output)?;
     let pdfium = pdfium()?;
     let mut mapped = Vec::with_capacity(specs.len());
     for s in specs {
@@ -518,6 +640,7 @@ fn organize_apply(
     output: String,
     password: Option<String>,
 ) -> Result<(), String> {
+    check_output_path(&output)?;
     let pdfium = pdfium()?;
     let mapped: Vec<ff_engine::PagePlanEntry> =
         plan.into_iter().map(plan_entry_from_dto).collect::<Result<_, String>>()?;
@@ -539,6 +662,7 @@ fn organize_extract(
     output: String,
     password: Option<String>,
 ) -> Result<(), String> {
+    check_output_path(&output)?;
     let pdfium = pdfium()?;
     ff_engine::extract_pages(
         &pdfium,
@@ -553,6 +677,7 @@ fn organize_extract(
 /// Trộn nhiều file PDF thành 1, theo đúng thứ tự `files`.
 #[tauri::command(async)]
 fn organize_merge(files: Vec<String>, output: String) -> Result<(), String> {
+    check_output_path(&output)?;
     let pdfium = pdfium()?;
     let paths: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
     ff_engine::merge_files(&pdfium, &paths, std::path::Path::new(&output)).map_err(|e| e.to_string())
@@ -568,6 +693,8 @@ fn organize_split(
     base_name: String,
     password: Option<String>,
 ) -> Result<Vec<String>, String> {
+    check_output_dir(&out_dir)?;
+    check_name_part("tiền tố tên tệp", &base_name)?;
     let pdfium = pdfium()?;
     let outputs = ff_engine::split_by_page_count(
         &pdfium,
@@ -607,6 +734,7 @@ fn organize_materialize(
 }
 
 pub(crate) fn render_temp_page(pdfium: &pdfium_render::prelude::Pdfium, path: &std::path::Path, page: u16, width: u32) -> Result<String, String> {
+    check_render_width(width)?;
     let rendered = ff_engine::render::render_page(pdfium, path, page, width, None).map_err(|e| e.to_string())?;
     png_data_url(&rendered.image)
 }
@@ -885,6 +1013,7 @@ fn edit_apply(
     output: String,
     password: Option<String>,
 ) -> Result<(), String> {
+    check_output_path(&output)?;
     let pdfium = pdfium()?;
     let mapped: Vec<ff_engine::EditOp> = ops.into_iter().map(edit_op_from_dto).collect::<Result<_, String>>()?;
     ff_engine::apply_edits(
@@ -925,6 +1054,7 @@ fn edit_apply_to_temp(input: String, page: u16, ops: Vec<EditOpDto>, password: O
 /// Xem trước WYSIWYG: áp `ops` vào file tạm rồi render trang `page` ra PNG.
 #[tauri::command(async)]
 fn edit_preview(input: String, page: u16, ops: Vec<EditOpDto>, width: u32, password: Option<String>) -> Result<String, String> {
+    check_render_width(width)?;
     let pdfium = pdfium()?;
     let mapped: Vec<ff_engine::EditOp> = ops.into_iter().map(edit_op_from_dto).collect::<Result<_, String>>()?;
     let tmp = std::env::temp_dir().join(format!("ff_preview_edit_{}.pdf", std::process::id()));
@@ -957,6 +1087,7 @@ fn redact_apply(
     if areas.is_empty() {
         return Err("chưa đánh dấu vùng redact nào".into());
     }
+    check_output_path(&output)?;
     let pdfium = pdfium()?;
     let mut total = 0usize;
     let mut cur = std::path::PathBuf::from(&input);
@@ -999,6 +1130,8 @@ fn security_encrypt(
     allow_extract: bool,
     allow_annotate: bool,
 ) -> Result<(), String> {
+    check_output_path(&output)?;
+    check_distinct(&input, &output)?;
     ff_engine::encrypt_with_password_perms(
         std::path::Path::new(&input),
         std::path::Path::new(&output),
@@ -1012,6 +1145,8 @@ fn security_encrypt(
 /// Gỡ mật khẩu (cần đúng password hiện tại).
 #[tauri::command(async)]
 fn security_decrypt(input: String, password: String, output: String) -> Result<(), String> {
+    check_output_path(&output)?;
+    check_distinct(&input, &output)?;
     ff_engine::decrypt_remove_password(
         std::path::Path::new(&input),
         &password,
@@ -1024,6 +1159,7 @@ fn security_decrypt(input: String, password: String, output: String) -> Result<(
 /// chuẩn hoá qua qpdf trước khi lopdf xử lý.
 #[tauri::command(async)]
 fn security_strip_metadata(input: String, output: String) -> Result<(), String> {
+    check_output_path(&output)?;
     let inp = std::path::Path::new(&input);
     let out = std::path::Path::new(&output);
     match ff_engine::strip_metadata(inp, out) {
@@ -1041,6 +1177,8 @@ fn security_strip_metadata(input: String, output: String) -> Result<(), String> 
 /// Lưu tối ưu: nén object stream + dọn object rác.
 #[tauri::command(async)]
 fn security_optimize(input: String, output: String) -> Result<(), String> {
+    check_output_path(&output)?;
+    check_distinct(&input, &output)?;
     ff_engine::optimize_save(std::path::Path::new(&input), std::path::Path::new(&output))
         .map_err(|e| e.to_string())
 }
@@ -1048,6 +1186,7 @@ fn security_optimize(input: String, output: String) -> Result<(), String> {
 /// Tạo Digital ID tự ký (RSA-2048) ghi ra file PEM.
 #[tauri::command(async)]
 fn sig_create_id(common_name: String, output: String) -> Result<(), String> {
+    check_output_new_kind(&output, &["pem"])?;
     ff_engine::generate_self_signed_id(&common_name, std::path::Path::new(&output))
         .map_err(|e| e.to_string())
 }
@@ -1061,6 +1200,7 @@ fn sig_sign(
     signer_name: String,
     output: String,
 ) -> Result<(), String> {
+    check_output_path(&output)?;
     ff_engine::sign_pdf(
         std::path::Path::new(&input),
         std::path::Path::new(&id_pem),
@@ -1169,6 +1309,7 @@ fn normalized_for_lopdf(input: &str) -> Result<(std::path::PathBuf, Option<std::
 /// Điền form theo danh sách (tên, giá trị), ghi ra `output`.
 #[tauri::command(async)]
 fn form_fill(input: String, values: Vec<FieldValueDto>, output: String) -> Result<usize, String> {
+    check_output_path(&output)?;
     let (src, tmp) = normalized_for_lopdf(&input)?;
     let vals: Vec<ff_engine::FieldValue> = values
         .into_iter()
@@ -1185,6 +1326,7 @@ fn form_fill(input: String, values: Vec<FieldValueDto>, output: String) -> Resul
 /// Flatten form (in giá trị vào trang, bỏ tương tác).
 #[tauri::command(async)]
 fn form_flatten(input: String, output: String, password: Option<String>) -> Result<(), String> {
+    check_output_path(&output)?;
     let pdfium = pdfium()?;
     ff_engine::flatten_form(
         &pdfium,
@@ -1211,6 +1353,7 @@ struct NewFieldDto {
 /// Tạo field mới (text/checkbox/combo).
 #[tauri::command(async)]
 fn form_create(input: String, fields: Vec<NewFieldDto>, output: String) -> Result<(), String> {
+    check_output_path(&output)?;
     let (src, tmp) = normalized_for_lopdf(&input)?;
     let mapped: Vec<ff_engine::NewField> = fields
         .into_iter()
@@ -1250,6 +1393,7 @@ fn form_export(input: String, output: String) -> Result<(), String> {
 /// Import FDF vào form, ghi ra `output`.
 #[tauri::command(async)]
 fn form_import_fdf(input: String, fdf: String, output: String) -> Result<usize, String> {
+    check_output_path(&output)?;
     let (src, tmp) = normalized_for_lopdf(&input)?;
     let r = ff_engine::import_fdf(&src, std::path::Path::new(&fdf), std::path::Path::new(&output))
         .map_err(|e| e.to_string());
@@ -1264,6 +1408,7 @@ fn form_import_fdf(input: String, fdf: String, output: String) -> Result<usize, 
 /// OCR toàn bộ tài liệu (Tesseract) → thêm lớp text ẩn, trả số từ nhận dạng.
 #[tauri::command(async)]
 fn ocr_run(input: String, lang: String, output: String) -> Result<usize, String> {
+    check_output_path(&output)?;
     let pdfium = pdfium()?;
     ff_engine::ocr_add_text_layer(
         &pdfium,
@@ -1279,6 +1424,7 @@ fn ocr_run(input: String, lang: String, output: String) -> Result<usize, String>
 /// PDF → PNG mỗi trang theo DPI, trả danh sách file.
 #[tauri::command(async)]
 fn convert_images(input: String, out_dir: String, dpi: f32) -> Result<Vec<String>, String> {
+    check_output_dir_creatable(&out_dir)?;
     let pdfium = pdfium()?;
     ff_engine::export_images(
         &pdfium,
@@ -1294,6 +1440,8 @@ fn convert_images(input: String, out_dir: String, dpi: f32) -> Result<Vec<String
 /// PDF → TXT.
 #[tauri::command(async)]
 fn convert_txt(input: String, output: String) -> Result<(), String> {
+    check_output_path(&output)?;
+    check_distinct(&input, &output)?;
     let pdfium = pdfium()?;
     ff_engine::export_text(&pdfium, std::path::Path::new(&input), std::path::Path::new(&output), None)
         .map_err(|e| e.to_string())
@@ -1303,6 +1451,8 @@ fn convert_txt(input: String, output: String) -> Result<(), String> {
 /// dùng bộ chuyển tự viết (text + bố cục cơ bản). Trả tên engine đã dùng.
 #[tauri::command(async)]
 fn convert_docx(input: String, output: String) -> Result<String, String> {
+    check_output_path(&output)?;
+    check_distinct(&input, &output)?;
     let inp = std::path::Path::new(&input);
     let out = std::path::PathBuf::from(&output);
     if ff_engine::find_soffice().is_ok() {
@@ -1328,6 +1478,7 @@ fn convert_docx(input: String, output: String) -> Result<String, String> {
 /// Office (docx/xlsx/pptx/odt...) → PDF qua LibreOffice. Trả đường dẫn PDF.
 #[tauri::command(async)]
 fn office_convert(input: String, out_dir: String) -> Result<String, String> {
+    check_output_dir_creatable(&out_dir)?;
     ff_engine::office_to_pdf(std::path::Path::new(&input), std::path::Path::new(&out_dir))
         .map(|p| p.to_string_lossy().into_owned())
         .map_err(|e| e.to_string())
@@ -1708,4 +1859,167 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("lỗi khi chạy ứng dụng Tauri");
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    /// Thư mục tạm riêng cho mỗi test (không đụng test chạy song song).
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ff_a2_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    // ---- check_render_width ----
+
+    /// Bề rộng ≥ 2^29 làm `width * 4` (chiều cao tối đa) tràn i32 trong engine
+    /// → luồng render panic, và lệnh `#[tauri::command(async)]` KHÔNG BAO GIỜ
+    /// trả lời: lời gọi treo vĩnh viễn.
+    #[test]
+    fn render_width_tran_so_bi_tu_choi_truoc_khi_vao_engine() {
+        for w in [1u32 << 29, 1_000_000_000, u32::MAX] {
+            let e = check_render_width(w).unwrap_err();
+            assert!(e.contains("bề rộng render tối đa"), "{w}: {e}");
+            assert!(e.contains(&w.to_string()), "thông báo phải nêu giá trị nhận được: {e}");
+        }
+    }
+
+    #[test]
+    fn render_width_0_co_thong_bao_ro_rang() {
+        let e = check_render_width(0).unwrap_err();
+        assert!(e.contains("lớn hơn 0"), "{e}");
+    }
+
+    #[test]
+    fn render_width_thuc_te_van_duoc_chap_nhan() {
+        // A4 ở zoom 5× trên màn 2× DPI ≈ 8_200px; bản in khổ lớn 600dpi ≈ 20_000px.
+        for w in [1, 150, 1_600, 8_200, 20_000, MAX_RENDER_WIDTH] {
+            assert!(check_render_width(w).is_ok(), "phải cho phép {w}px");
+        }
+        // Giới hạn phải nằm an toàn dưới ngưỡng tràn của engine (width * 4).
+        assert!((MAX_RENDER_WIDTH as u64) * 4 < i32::MAX as u64);
+    }
+
+    // ---- check_name_part ----
+
+    /// Hậu tố xử lý lô / tiền tố tách tệp được GHÉP vào tên tệp rồi join với
+    /// thư mục đích: dấu phân cách thư mục trong đó ghi kết quả ra NGOÀI thư
+    /// mục người dùng đã chọn và có thể đè tệp bất kỳ.
+    #[test]
+    fn mau_ten_tep_khong_duoc_thoat_ra_khoi_thu_muc() {
+        let bad = [
+            "/../../ESC",
+            "..\\..\\x",
+            "a/b",
+            "a\\b",
+            "C:/Windows/x",
+            "a:b",
+            "x*?\"",
+            "d\u{0}e",
+        ];
+        for b in bad {
+            assert!(check_name_part("hậu tố tên tệp", b).is_err(), "phải từ chối {b:?}");
+        }
+    }
+
+    #[test]
+    fn mau_ten_tep_binh_thuong_van_qua() {
+        // Hậu tố mặc định của UI, tên có dấu tiếng Việt, tên nhiều dấu chấm.
+        for ok in ["_out", "", "Báo cáo quý 1", "report..final", "a-b_c (1)", "ăn🚀"] {
+            assert!(check_name_part("tiền tố tên tệp", ok).is_ok(), "phải cho phép {ok:?}");
+        }
+    }
+
+    // ---- check_output_path / check_output_dir ----
+
+    #[test]
+    fn noi_luu_la_thu_muc_bao_ro_thay_vi_os_error_5() {
+        let d = tmpdir("outdir");
+        let e = check_output_path(&d.to_string_lossy()).unwrap_err();
+        assert!(e.contains("thư mục"), "{e}");
+        assert!(!e.contains("os error"), "không được lộ lỗi hệ điều hành thô: {e}");
+    }
+
+    #[test]
+    fn thu_muc_luu_khong_ton_tai_bao_ro_thay_vi_os_error_3() {
+        let p = tmpdir("nodir").join("khong-co").join("a.pdf");
+        let e = check_output_path(&p.to_string_lossy()).unwrap_err();
+        assert!(e.contains("không tồn tại"), "{e}");
+        assert!(!e.contains("os error"), "{e}");
+    }
+
+    #[test]
+    fn noi_luu_rong_bao_ro() {
+        assert!(check_output_path("").is_err());
+        assert!(check_output_path("   ").is_err());
+        assert!(check_output_dir("").is_err());
+    }
+
+    #[test]
+    fn noi_luu_hop_le_van_qua() {
+        let d = tmpdir("ok");
+        assert!(check_output_path(&d.join("ket-qua.pdf").to_string_lossy()).is_ok());
+        assert!(check_output_dir(&d.to_string_lossy()).is_ok());
+        // Tên trần (ghi vào thư mục làm việc) không có thư mục cha → vẫn hợp lệ.
+        assert!(check_output_path("ket-qua.pdf").is_ok());
+    }
+
+    #[test]
+    fn thu_muc_luu_la_mot_tep_bao_ro_thay_vi_os_error_183() {
+        let d = tmpdir("dirisfile");
+        let f = d.join("la-tep.pdf");
+        std::fs::write(&f, b"%PDF-1.4\n").unwrap();
+        let e = check_output_dir(&f.to_string_lossy()).unwrap_err();
+        assert!(e.contains("tệp"), "{e}");
+        assert!(!e.contains("os error"), "{e}");
+    }
+
+    #[test]
+    fn thu_muc_tu_tao_duoc_chi_chan_khi_dang_la_mot_tep() {
+        let d = tmpdir("creatable");
+        let f = d.join("la-tep.pdf");
+        std::fs::write(&f, b"%PDF-1.4\n").unwrap();
+        assert!(check_output_dir_creatable(&f.to_string_lossy()).is_err());
+        assert!(check_output_dir_creatable("").is_err());
+        // Thư mục chưa có vẫn hợp lệ: engine tự tạo khi xuất ảnh / Office.
+        assert!(check_output_dir_creatable(&d.join("se-tao").to_string_lossy()).is_ok());
+        assert!(check_output_dir_creatable(&d.to_string_lossy()).is_ok());
+    }
+
+    // ---- check_distinct ----
+
+    /// MẤT DỮ LIỆU: các lệnh xuất ra ĐỊNH DẠNG KHÁC (convert_txt, convert_docx,
+    /// export_run, formx_export, editx_extract_image…) ghi thẳng đè lên tệp
+    /// nguồn khi đích trùng nguồn, rồi báo THÀNH CÔNG — PDF của người dùng bị
+    /// thay bằng text/docx/FDF/PNG và không lấy lại được.
+    #[test]
+    fn xuat_de_len_chinh_tep_nguon_bi_chan() {
+        let d = tmpdir("destructive");
+        let pdf = d.join("tai-lieu.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n...").unwrap();
+        let p = pdf.to_string_lossy().into_owned();
+        assert!(check_distinct(&p, &p).is_err(), "đích == nguồn phải bị chặn");
+        // Đích khác (đuôi khác, cùng thư mục) vẫn phải chạy được.
+        assert!(check_distinct(&p, &d.join("tai-lieu.txt").to_string_lossy()).is_ok());
+        assert!(check_distinct(&p, &d.join("tai-lieu.docx").to_string_lossy()).is_ok());
+    }
+
+
+    /// qpdf từ chối ghi đè tệp nguồn và in ra TRANG TRỢ GIÚP của nó, lọt tới
+    /// người dùng thành "qpdf lỗi: qpdf --help general help and a topic list".
+    #[test]
+    fn nguon_trung_dich_bao_ro_thay_vi_trang_tro_giup_cua_qpdf() {
+        let d = tmpdir("same");
+        let f = d.join("a.pdf");
+        std::fs::write(&f, b"%PDF-1.4\n").unwrap();
+        let p = f.to_string_lossy().into_owned();
+        let e = check_distinct(&p, &p).unwrap_err();
+        assert!(e.contains("phải khác nhau"), "{e}");
+        // Cùng một tệp viết theo kiểu đường dẫn khác cũng phải bắt được.
+        let other = d.join(".").join("a.pdf").to_string_lossy().into_owned();
+        assert!(check_distinct(&p, &other).is_err(), "{other}");
+        assert!(check_distinct(&p, &d.join("b.pdf").to_string_lossy()).is_ok());
+    }
 }

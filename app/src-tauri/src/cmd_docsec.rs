@@ -117,6 +117,7 @@ pub async fn redact_apply_styled(
     output: String,
     password: Option<String>,
 ) -> Result<usize, String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         if areas.is_empty() {
             return Err("chưa đánh dấu vùng redact nào".into());
@@ -246,6 +247,7 @@ pub async fn sanitize_examine(input: String) -> Result<SanitizeReportDto, String
 /// Xoá các hạng mục đã chọn, ghi `output`.
 #[tauri::command]
 pub async fn sanitize_apply(input: String, output: String, options: SanitizeOptionsDto) -> Result<SanitizeReportDto, String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         let o = ff_engine::SanitizeOptions {
             metadata: options.metadata,
@@ -306,6 +308,9 @@ pub async fn attach_list(input: String) -> Result<Vec<AttachmentDto>, String> {
 
 #[tauri::command]
 pub async fn attach_extract(input: String, key: String, output: String) -> Result<(), String> {
+    crate::check_output_path(&output)?;
+    // Ghi tệp đính kèm đè lên chính PDF chứa nó thì tài liệu mất sạch.
+    crate::check_distinct(&input, &output)?;
     blocking(move || ff_engine::extract_attachment(Path::new(&input), &key, Path::new(&output)).map_err(es)).await
 }
 
@@ -360,6 +365,7 @@ pub enum AttachmentOpDto {
 /// Ghi các thay đổi đính kèm ra tệp mới; trả danh sách mới.
 #[tauri::command]
 pub async fn attach_apply(input: String, ops: Vec<AttachmentOpDto>, output: String) -> Result<Vec<AttachmentDto>, String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         let ops: Vec<ff_engine::AttachmentOp> = ops
             .into_iter()
@@ -572,6 +578,7 @@ pub struct DocPropsUpdateDto {
 
 #[tauri::command]
 pub async fn docprops_write(input: String, output: String, update: DocPropsUpdateDto) -> Result<(), String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         let u = ff_engine::DocPropsUpdate {
             title: update.title,
@@ -636,6 +643,7 @@ pub struct A11yFixesDto {
 
 #[tauri::command]
 pub async fn a11y_fix(input: String, output: String, fixes: A11yFixesDto) -> Result<usize, String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         let f = ff_engine::A11yFixes {
             title: fixes.title,
@@ -681,6 +689,7 @@ pub struct AltDto {
 
 #[tauri::command]
 pub async fn a11y_set_alt(input: String, output: String, alts: Vec<AltDto>) -> Result<usize, String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         let v: Vec<(String, String)> = alts.into_iter().map(|a| (a.id, a.alt)).collect();
         ff_engine::set_alt_texts(Path::new(&input), Path::new(&output), &v).map_err(es)

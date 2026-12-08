@@ -75,12 +75,20 @@ fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Option<&'a Ob
     None
 }
 
-fn rect_of(o: &Object) -> Option<[f32; 4]> {
+/// Hộp [l b r t] (chuẩn hoá thứ tự). Mảng VÀ từng phần tử đều có thể là tham
+/// chiếu gián tiếp (một số bộ sinh PDF ghi /MediaBox [0 0 50 0 R 51 0 R], hay
+/// /Rect gián tiếp): không deref thì hộp trang rơi về mặc định 612×792 (toạ độ
+/// liên kết sai trên trang đã crop/xoay) và annotation bị BỎ khỏi danh sách.
+fn rect_of(doc: &Document, o: &Object) -> Option<[f32; 4]> {
+    let o = doc.dereference(o).map(|(_, x)| x).unwrap_or(o);
     let a = o.as_array().ok()?;
     if a.len() != 4 {
         return None;
     }
-    let v: Vec<f32> = a.iter().filter_map(|x| x.as_float().ok()).collect();
+    let v: Vec<f32> = a
+        .iter()
+        .filter_map(|x| doc.dereference(x).map(|(_, y)| y).unwrap_or(x).as_float().ok())
+        .collect();
     if v.len() != 4 {
         return None;
     }
@@ -89,8 +97,8 @@ fn rect_of(o: &Object) -> Option<[f32; 4]> {
 
 fn geom(doc: &Document, page: ObjectId) -> Geom {
     let r = inherited(doc, page, b"CropBox")
-        .and_then(rect_of)
-        .or_else(|| inherited(doc, page, b"MediaBox").and_then(rect_of))
+        .and_then(|o| rect_of(doc, o))
+        .or_else(|| inherited(doc, page, b"MediaBox").and_then(|o| rect_of(doc, o)))
         .unwrap_or([0.0, 0.0, 612.0, 792.0]);
     let rot = inherited(doc, page, b"Rotate").and_then(|o| o.as_i64().ok()).unwrap_or(0);
     Geom { x0: r[0], y0: r[1], x1: r[2], y1: r[3], rot: ((rot % 360) + 360) % 360 }
@@ -177,7 +185,7 @@ fn list_links_doc(doc: &Document) -> Vec<LinkInfo> {
             if dict.get(b"Subtype").and_then(|o| o.as_name()).map(|n| n != b"Link").unwrap_or(true) {
                 continue;
             }
-            let Some(r) = dict.get(b"Rect").ok().and_then(rect_of) else { continue };
+            let Some(r) = dict.get(b"Rect").ok().and_then(|o| rect_of(doc, o)) else { continue };
             let (dest, uri, other) = if let Ok(d) = dict.get(b"Dest") {
                 (resolve_dest(doc, &pages, d), None, None)
             } else if let Ok(a) = dict.get(b"A") {

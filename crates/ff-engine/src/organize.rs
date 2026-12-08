@@ -729,7 +729,9 @@ pub fn split_by_page_count(
     let mut start = 0u16;
     let mut part = 1u32;
     while start < count {
-        let end = (start + pages_per_file).min(count);
+        // saturating: `start + pages_per_file` tràn u16 khi tài liệu > 32768
+        // trang và mỗi tệp cũng > 32768 trang (tràn số = panic ở bản debug).
+        let end = start.saturating_add(pages_per_file).min(count);
         let plan: Vec<PagePlanEntry> = (start..end).map(PagePlanEntry::existing).collect();
         let out = out_dir.join(format!("{base_name}_part{part}.pdf"));
         build_document(pdfium, input, &plan, &out, password)?;

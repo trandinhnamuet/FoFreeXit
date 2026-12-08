@@ -110,6 +110,7 @@ pub fn create_from_images(
     output: String,
     ocr: Option<OcrAfterDto>,
 ) -> Result<CreateResultDto, String> {
+    crate::check_output_path(&output)?;
     let opts = image_opts(&setup)?;
     let out = Path::new(&output);
     match ocr {
@@ -138,6 +139,7 @@ pub fn create_blank(
     count: u32,
     output: String,
 ) -> Result<u32, String> {
+    crate::check_output_path(&output)?;
     let (w, h) = page_size(&size, width_mm, height_mm)?;
     let (short, long) = (w.min(h), w.max(h));
     let (w, h) = match orientation.as_str() {
@@ -170,6 +172,8 @@ fn default_font_size() -> f32 {
 /// Tệp văn bản (.txt UTF-8…) → PDF.
 #[tauri::command(async)]
 pub fn create_from_text(input: String, setup: TextSetupDto, output: String) -> Result<u32, String> {
+    crate::check_output_path(&output)?;
+    crate::check_distinct(&input, &output)?;
     let (w, h) = page_size(&setup.size, None, None)?;
     let (short, long) = (w.min(h), w.max(h));
     let (w, h) = if setup.orientation == "landscape" { (long, short) } else { (short, long) };
@@ -196,6 +200,8 @@ pub fn create_from_web(source: String, output: String, wait_ms: Option<u32>) -> 
 /// đè tệp trùng tên cạnh tệp nguồn).
 #[tauri::command(async)]
 pub fn create_from_office(input: String, output: String) -> Result<u32, String> {
+    crate::check_output_path(&output)?;
+    crate::check_distinct(&input, &output)?;
     let dir = std::env::temp_dir().join(format!("ff_office_{}", stamp()));
     let produced = ff_engine::office_to_pdf(Path::new(&input), &dir).map_err(|e| e.to_string())?;
     let r = std::fs::copy(&produced, &output).map_err(|e| e.to_string());
@@ -482,6 +488,8 @@ fn via_office(
 /// `target` = tệp đích, riêng png/jpeg là THƯ MỤC.
 #[tauri::command(async)]
 pub fn export_run(input: String, format: String, opts: ExportOptsDto, target: String) -> Result<ExportResultDto, String> {
+    crate::check_output_path(&target)?;
+    crate::check_distinct(&input, &target)?;
     let pdfium = pdfium()?;
     let inp = Path::new(&input);
     let out = Path::new(&target);

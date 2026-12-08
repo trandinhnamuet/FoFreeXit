@@ -261,6 +261,7 @@ pub async fn formx_apply(
         .map(|e| FieldEdit { widget_id: e.widget_id, delete: e.delete, rect: e.rect, props: e.props.map(to_spec) })
         .collect();
     let fills = to_fills(fills);
+    crate::check_output_path(&output)?;
     blocking(move || {
         with_lopdf(&input, |src| {
             ff_engine::apply_form_changes(src, &creates, &edits, &fills, Path::new(&output)).map_err(|e| e.to_string())
@@ -272,6 +273,7 @@ pub async fn formx_apply(
 /// Reset form về giá trị mặc định (`clear` = xoá trắng). `names` rỗng = mọi field.
 #[tauri::command]
 pub async fn formx_reset(input: String, output: String, names: Vec<String>, clear: bool) -> Result<usize, String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         with_lopdf(&input, |src| ff_engine::reset_form(src, Path::new(&output), &names, clear).map_err(|e| e.to_string()))
     })
@@ -307,6 +309,10 @@ pub async fn formx_recognize(path: String, pages: Option<Vec<u16>>) -> Result<Ve
 /// Xuất dữ liệu form theo đuôi file (.fdf/.xfdf/.xml/.csv/.txt).
 #[tauri::command]
 pub async fn formx_export(input: String, output: String) -> Result<(), String> {
+    crate::check_output_path(&output)?;
+    // Xuất dữ liệu form ghi ra FDF/CSV/TXT: trùng với `input` thì PDF nguồn
+    // bị ghi đè bằng dữ liệu form và lệnh vẫn báo thành công.
+    crate::check_distinct(&input, &output)?;
     blocking(move || with_lopdf(&input, |src| ff_engine::export_form_data(src, Path::new(&output)).map_err(|e| e.to_string())))
         .await
 }
@@ -314,6 +320,7 @@ pub async fn formx_export(input: String, output: String) -> Result<(), String> {
 /// Nhập dữ liệu form (FDF/XFDF/XML/CSV/TXT) → ghi PDF mới.
 #[tauri::command]
 pub async fn formx_import(input: String, data: String, output: String) -> Result<usize, String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         with_lopdf(&input, |src| {
             ff_engine::import_form_data(src, Path::new(&data), Path::new(&output)).map_err(|e| e.to_string())

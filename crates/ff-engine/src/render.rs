@@ -57,7 +57,39 @@ pub fn page_count(pdfium: &Pdfium, input: &Path, password: Option<&str>) -> Resu
     let document = pdfium
         .load_pdf_from_file(input, password)
         .map_err(|e| EngineError::Pdfium(e.to_string()))?;
-    Ok(document.pages().len())
+    Ok(loadable_page_count(&document))
+}
+
+/// Số trang MỞ ĐƯỢC THẬT.
+///
+/// `FPDF_GetPageCount` tin vào `/Count` của cây trang. File hỏng khai `/Count 5`
+/// nhưng chỉ có 1 kid thật (hoặc có kid là nút `/Pages` lồng sai, hoặc cây trang
+/// có vòng lặp) thì PDFium vẫn báo 5 trang, còn `FPDF_LoadPage` trả null từ
+/// trang thứ 2 → `identity_plan` dựng kế hoạch 5 khe và MỌI thao tác dựng lại
+/// tài liệu (Xoay / Xoá trang / Tổ chức / Tách) chết ở `copy_page` với
+/// "lỗi xử lý PDF (Unknown)": tệp không làm được gì nữa.
+///
+/// PDFium duyệt cây theo thứ tự nên các trang mở được luôn là một ĐOẠN ĐẦU →
+/// tệp lành chỉ tốn thêm 1 lần nạp trang (trang cuối), tệp hỏng tìm nhị phân.
+pub(crate) fn loadable_page_count(document: &PdfDocument) -> u16 {
+    let n = document.pages().len();
+    if n == 0 || document.pages().get(n - 1).is_ok() {
+        return n;
+    }
+    if document.pages().get(0).is_err() {
+        return 0;
+    }
+    // Bất biến: trang `lo` mở được, trang `hi` không.
+    let (mut lo, mut hi) = (0u16, n - 1);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if document.pages().get(mid).is_ok() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo + 1
 }
 
 /// Render một trang (0-based) ra ảnh với chiều rộng mục tiêu `target_width` px.
@@ -72,14 +104,28 @@ pub fn render_page(
         .load_pdf_from_file(input, password)
         .map_err(|e| EngineError::Pdfium(e.to_string()))?;
 
-    let page = document
+    let mut page = document
         .pages()
         .get(page_index)
         .map_err(|e| EngineError::Pdfium(format!("không lấy được trang {page_index}: {e}")))?;
 
+    // CropBox rời hẳn MediaBox → PDFium giao ra hộp rỗng, trang thành 0×0 và
+    // `render` trả lỗi "Unknown": trang không xem được chút nào. Đặt lại
+    // CropBox = MediaBox TRONG BỘ NHỚ (không ghi file) để hiện phần thật của
+    // trang, giống Acrobat/Foxit.
+    if page.width().value <= 0.0 || page.height().value <= 0.0 {
+        if let Ok(media) = page.boundaries().media() {
+            if media.bounds.width().value > 0.0 && media.bounds.height().value > 0.0 {
+                let _ = page.boundaries_mut().set_crop(media.bounds);
+            }
+        }
+    }
+
     let config = PdfRenderConfig::new()
         .set_target_width(target_width as i32)
-        .set_maximum_height((target_width as i32) * 4);
+        // (w as i32) * 4 TRÀN i32 khi w >= 2^29 → panic trên luồng render; lệnh
+        // async nuốt panic nên giao diện treo mãi. saturating_* để không tràn.
+        .set_maximum_height(target_width.saturating_mul(4).min(i32::MAX as u32) as i32);
 
     let bitmap = page
         .render_with_config(&config)

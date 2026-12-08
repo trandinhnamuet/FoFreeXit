@@ -190,6 +190,8 @@ fn outs(v: Vec<std::path::PathBuf>) -> Vec<String> {
 /// Tách theo dải trang "1-3, 4-10, 11-" (mỗi dải một tệp).
 #[tauri::command(async)]
 pub fn split_by_ranges(input: String, spec: String, out_dir: String, base_name: String) -> Result<Vec<String>, String> {
+    crate::check_output_dir(&out_dir)?;
+    crate::check_name_part("tiền tố tên tệp", &base_name)?;
     let pdfium = pdfium()?;
     let p = Path::new(&input);
     let count = ff_engine::page_count(&pdfium, p, None).map_err(|e| e.to_string())?;
@@ -202,6 +204,8 @@ pub fn split_by_ranges(input: String, spec: String, out_dir: String, base_name: 
 /// Tách theo bookmark cấp cao nhất (tên tệp = tiêu đề bookmark).
 #[tauri::command(async)]
 pub fn split_by_bookmarks(input: String, out_dir: String, base_name: String) -> Result<Vec<String>, String> {
+    crate::check_output_dir(&out_dir)?;
+    crate::check_name_part("tiền tố tên tệp", &base_name)?;
     let pdfium = pdfium()?;
     ff_engine::split_by_bookmarks(&pdfium, Path::new(&input), Path::new(&out_dir), &base_name, None)
         .map(outs)
@@ -214,6 +218,8 @@ pub fn split_by_size(input: String, max_mb: f64, out_dir: String, base_name: Str
     if !(max_mb > 0.0) {
         return Err("dung lượng phải > 0".into());
     }
+    crate::check_output_dir(&out_dir)?;
+    crate::check_name_part("tiền tố tên tệp", &base_name)?;
     let pdfium = pdfium()?;
     let bytes = (max_mb * 1024.0 * 1024.0) as u64;
     ff_engine::split_by_size(&pdfium, Path::new(&input), bytes, Path::new(&out_dir), &base_name, None)

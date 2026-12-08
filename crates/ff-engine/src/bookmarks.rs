@@ -182,8 +182,13 @@ fn resolve_dest_depth(doc: &Document, pages: &HashMap<ObjectId, u32>, dest: &Obj
             let first = arr.first()?;
             let page = match first {
                 Object::Reference(id) => pages.get(id).copied(),
-                // File lỗi/đích từ xa ghi số trang thay cho tham chiếu.
-                Object::Integer(i) if *i >= 0 => Some(*i as u32),
+                // File lỗi/đích từ xa ghi số trang thay cho tham chiếu. Số NGOÀI
+                // tài liệu (đích GoToR của tệp khác, hoặc file hỏng) không phải
+                // trang của tệp này: giữ lại thì bảng Bookmark/Liên kết hiện số
+                // trang không tồn tại, và `write_level` từ chối lưu CẢ cây
+                // ("bookmark … trỏ tới trang N không tồn tại") — người dùng
+                // không sửa được bookmark nào nữa. Coi như không có đích.
+                Object::Integer(i) if *i >= 0 && (*i as usize) < pages.len() => Some(*i as u32),
                 _ => None,
             };
             let kind = arr.get(1).and_then(|o| o.as_name().ok()).unwrap_or(b"XYZ");

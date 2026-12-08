@@ -1,4 +1,7 @@
 /target
+# Thu muc build phu (CARGO_TARGET_DIR rieng khi chay song song)
+/target-*
+/app/src-tauri/target-*
 **/*.rs.bk
 Cargo.lock.bak
 

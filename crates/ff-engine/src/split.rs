@@ -161,7 +161,11 @@ pub fn split_by_bookmarks(
     base_name: &str,
     password: Option<&str>,
 ) -> Result<Vec<PathBuf>, EngineError> {
-    let doc = crate::pdfobj::load(input)?;
+    // load_doc (KHÔNG phải pdfobj::load) để từ chối tài liệu còn mã hoá: lopdf
+    // không giải mã, nên đọc outline của tệp có mật khẩu chủ sở hữu trả về
+    // tiêu đề là BẢN MÃ — tên tệp phần tách thành ký tự rác và /Dest giải sai
+    // → trang rơi nhầm phần. Thà báo lỗi rõ còn hơn tách sai âm thầm.
+    let doc = crate::bookmarks::load_doc(input)?;
     let count = doc.get_pages().len() as u32;
     let tree = read_outline_doc(&doc);
     drop(doc);

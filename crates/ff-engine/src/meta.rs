@@ -122,8 +122,8 @@ pub fn doc_overview(
 fn dims_of(document: &PdfDocument) -> Vec<PageDim> {
     let mut dims = Vec::new();
     for (i, page) in document.pages().iter().enumerate() {
-        let width_pt = page.width().value;
-        let height_pt = page.height().value;
+        let mut width_pt = page.width().value;
+        let mut height_pt = page.height().value;
         let rotation: u16 = match page.rotation() {
             Ok(PdfPageRenderRotation::Degrees90) => 90,
             Ok(PdfPageRenderRotation::Degrees180) => 180,
@@ -138,6 +138,19 @@ fn dims_of(document: &PdfDocument) -> Vec<PageDim> {
                 (0.0, 0.0, width_pt, height_pt)
             }
         });
+        // CropBox rời hẳn MediaBox (vd [2000 2000 3000 3000] trên trang A4):
+        // PDFium giao hai hộp ra rỗng → `page.width()/height()` = 0, viewer
+        // nhận trang 0×0 và không hiển thị được gì. `visible_box` đã quay về
+        // MediaBox cho hộp trang; lấy luôn kích thước từ đó (Acrobat/Foxit
+        // cũng hiện MediaBox trong trường hợp này).
+        if width_pt <= 0.0 || height_pt <= 0.0 {
+            let (bw, bh) = (box_right - box_left, box_top - box_bottom);
+            if bw > 0.0 && bh > 0.0 {
+                let swap = rotation % 180 == 90;
+                width_pt = if swap { bh } else { bw };
+                height_pt = if swap { bw } else { bh };
+            }
+        }
         dims.push(PageDim {
             index: i as u16,
             width_pt,
@@ -166,21 +179,42 @@ pub fn outline(
 
 fn outline_of(document: &PdfDocument) -> Vec<OutlineItem> {
     // Duyệt cây theo first_child/next_sibling để có ĐỘ SÂU thật (trước đây mọi
-    // mục level 0 → mục lục lồng nhau hiện phẳng). Giới hạn số mục/độ sâu
-    // chống vòng lặp ở tệp outline hỏng.
-    fn walk(node: Option<PdfBookmark>, level: u32, items: &mut Vec<OutlineItem>) {
+    // mục level 0 → mục lục lồng nhau hiện phẳng).
+    //
+    // Outline hỏng có thể có vòng lặp /Next hoặc /First (nút trỏ về chính nó
+    // hay về anh em trước đó). Chỉ chặn bằng số mục/độ sâu thì vẫn sinh tới
+    // 100.000 mục rác (hàng MB) và treo UI một lúc → NHỚ nút đã đi qua
+    // (PdfBookmark so sánh theo FPDF_BOOKMARK, bền trong một lần mở tài liệu)
+    // và dừng ngay khi gặp lại. Nhánh lopdf (`bookmarks::read_siblings`) đã
+    // làm đúng như vậy từ trước.
+    fn walk<'a>(
+        node: Option<PdfBookmark<'a>>,
+        level: u32,
+        items: &mut Vec<OutlineItem>,
+        seen: &mut std::collections::HashSet<PdfBookmark<'a>>,
+    ) {
         let mut cur = node;
         while let Some(bm) = cur {
-            if items.len() >= 100_000 || level > 64 {
+            if items.len() >= 100_000 || level > 64 || !seen.insert(bm.clone()) {
                 return;
             }
             let page_index = bm.destination().and_then(|d| d.page_index().ok()).map(|i| i as u16);
             items.push(OutlineItem { title: bm.title().unwrap_or_default(), page_index, level });
-            walk(bm.first_child(), level + 1, items);
+            walk(bm.first_child(), level + 1, items, seen);
             cur = bm.next_sibling();
         }
     }
     let mut items = Vec::new();
-    walk(document.bookmarks().root(), 0, &mut items);
+    let mut seen = std::collections::HashSet::new();
+    walk(document.bookmarks().root(), 0, &mut items, &mut seen);
+    // /Dest ghi SỐ trang (thay cho tham chiếu) nằm ngoài tài liệu: PDFium cắt
+    // bớt rồi trả về một chỉ số bừa (vd /Dest [999999 …] → 16959). Bỏ đích thay
+    // vì để bảng mục lục mời người dùng nhảy tới trang không có thật.
+    let n = crate::render::loadable_page_count(document);
+    for it in &mut items {
+        if it.page_index.map(|p| p >= n).unwrap_or(false) {
+            it.page_index = None;
+        }
+    }
     items
 }

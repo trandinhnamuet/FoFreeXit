@@ -94,6 +94,7 @@ pub async fn signx_create_pfx(
     password: String,
     output: String,
 ) -> Result<(), String> {
+    crate::check_output_new_kind(&output, &["pfx", "p12"])?;
     blocking(move || {
         ff_engine::generate_self_signed_pfx(&common_name, &organization, &email, &password, Path::new(&output))
             .map_err(|e| e.to_string())
@@ -391,6 +392,8 @@ pub async fn batch_run(
     out_dir: String,
     suffix: String,
 ) -> Result<Vec<ff_engine::BatchFileResult>, String> {
+    crate::check_output_dir(&out_dir)?;
+    crate::check_name_part("hậu tố tên tệp", &suffix)?;
     BATCH_CANCEL.store(false, Ordering::SeqCst);
     blocking(move || {
         let pdfium = crate::pdfium()?;
@@ -429,6 +432,9 @@ pub fn batch_pick_files(app: tauri::AppHandle) -> Vec<String> {
 /// Liệt kê PDF trong thư mục (tuỳ chọn đệ quy), sắp theo tên.
 #[tauri::command(async)]
 pub fn batch_list_folder(dir: String, recursive: bool) -> Result<Vec<String>, String> {
+    if !Path::new(&dir).is_dir() {
+        return Err(format!("không phải thư mục: {dir}"));
+    }
     fn walk(d: &Path, rec: bool, depth: u32, out: &mut Vec<String>) {
         let Ok(rd) = std::fs::read_dir(d) else { return };
         for e in rd.flatten() {

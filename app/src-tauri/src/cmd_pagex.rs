@@ -279,6 +279,7 @@ fn render_preview(
     tag: &str,
     job: impl FnOnce(&pdfium_render::prelude::Pdfium, &Path, &Path) -> Result<(), ff_engine::EngineError>,
 ) -> Result<String, String> {
+    crate::check_render_width(width)?;
     let pdfium = crate::pdfium()?;
     let tmp = temp_preview(tag);
     let r = job(&pdfium, Path::new(input), &tmp).map_err(|e| e.to_string());
@@ -296,6 +297,7 @@ pub async fn pagex_stamp_add(
     output: String,
     password: Option<String>,
 ) -> Result<(), String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         let pdfium = crate::pdfium()?;
         let ws = stamp_spec(spec)?;
@@ -338,6 +340,7 @@ pub async fn pagex_stamp_preview(
 /// Thêm đầu & chân trang.
 #[tauri::command]
 pub async fn pagex_hf_add(input: String, spec: HfDto, output: String, password: Option<String>) -> Result<(), String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         let pdfium = crate::pdfium()?;
         ff_engine::add_header_footer(&pdfium, Path::new(&input), &hf_spec(spec), Path::new(&output), password.as_deref())
@@ -394,6 +397,17 @@ pub async fn pagex_bates_add(
     out_dir: Option<String>,
     name_suffix: String,
 ) -> Result<Vec<BatesRangeDto>, String> {
+    if let Some(o) = &output {
+        if jobs.len() == 1 {
+            crate::check_output_path(o)?;
+        }
+    }
+    if let Some(d) = &out_dir {
+        if jobs.len() > 1 || output.is_none() {
+            crate::check_output_dir(d)?;
+            crate::check_name_part("hậu tố tên tệp", &name_suffix)?;
+        }
+    }
     blocking(move || {
         if jobs.is_empty() {
             return Err("danh sách tệp trống".into());
@@ -473,6 +487,7 @@ pub async fn pagex_marks_remove(
     output: String,
     password: Option<String>,
 ) -> Result<usize, String> {
+    crate::check_output_path(&output)?;
     blocking(move || {
         let kinds = parse_kind(&kind)?;
         let pdfium = crate::pdfium()?;

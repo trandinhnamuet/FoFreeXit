@@ -743,7 +743,8 @@ fn render_raw(page: &PdfPage, dpi: f32) -> Option<RawImage> {
     let w_px = ((page.width().value * dpi / 72.0).round() as i32).max(1);
     let cfg = PdfRenderConfig::new()
         .set_target_width(w_px)
-        .set_maximum_height(w_px * 10)
+        // Trang rất lớn + DPI cao: w_px * 10 tràn i32 → panic khi so sánh.
+        .set_maximum_height(w_px.saturating_mul(10))
         .render_annotations(false)
         .render_form_data(false);
     let bmp = page.render_with_config(&cfg).ok()?;
@@ -801,8 +802,10 @@ pub fn compare_documents(
     };
     let old_sizes = sizes(&da);
     let new_sizes = sizes(&db);
-    let pa = page_list(&o.old_pages, da.pages().len());
-    let pb = page_list(&o.new_pages, db.pages().len());
+    // Số trang MỞ ĐƯỢC, không phải `/Count` (xem `render::loadable_page_count`):
+    // tệp khai thừa trang thì `pages().get(i)` lỗi và cả phép so sánh hỏng.
+    let pa = page_list(&o.old_pages, crate::render::loadable_page_count(&da));
+    let pb = page_list(&o.new_pages, crate::render::loadable_page_count(&db));
 
     // 1. Trích từ mọi trang được chọn.
     let total = pa.len() + pb.len();

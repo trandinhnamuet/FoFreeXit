@@ -307,6 +307,7 @@ pub fn annot_save(
     author: Option<String>,
     date: Option<String>,
 ) -> Result<(), String> {
+    crate::check_output_path(&output)?;
     // Lưu đè chính tệp đang mở: ghi ra tệp tạm cạnh đó rồi thay thế — không
     // bao giờ ghi thẳng lên tệp đang đọc.
     let same = Path::new(&input) == Path::new(&output);
@@ -345,6 +346,7 @@ pub fn annot_save(
 /// Render trang nhưng ẩn các annotation đang sửa/xoá trên UI (chỉ số /Annots).
 #[tauri::command(async)]
 pub fn annot_render_page(path: String, page: u16, width: u32, hide: Vec<usize>) -> Result<String, String> {
+    crate::check_render_width(width)?;
     let pdfium = crate::pdfium()?;
     let img = ff_engine::render_page_hiding(&pdfium, Path::new(&path), page, width, &hide)
         .map_err(|e| e.to_string())?;
