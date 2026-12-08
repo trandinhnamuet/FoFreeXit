@@ -21,6 +21,8 @@ pub struct BookmarkDto {
     italic: bool,
     color: Option<[u8; 3]>,
     open: bool,
+    /// Action khác GoTo/URI (cú pháp PDF) — UI chuyền qua lại nguyên vẹn.
+    other_action: Option<String>,
     children: Vec<BookmarkDto>,
 }
 
@@ -38,6 +40,7 @@ impl From<ff_engine::Bookmark> for BookmarkDto {
             italic: b.italic,
             color: b.color,
             open: b.open,
+            other_action: b.other_action,
             children: b.children.into_iter().map(Into::into).collect(),
         }
     }
@@ -57,6 +60,7 @@ impl From<BookmarkDto> for ff_engine::Bookmark {
             italic: b.italic,
             color: b.color,
             open: b.open,
+            other_action: b.other_action,
             children: b.children.into_iter().map(Into::into).collect(),
         }
     }

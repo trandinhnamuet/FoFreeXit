@@ -132,6 +132,9 @@ pub fn read_properties(
         .and_then(|p| page_box(&doc, *p))
         .map(|b| (b[2] - b[0], b[3] - b[1]))
         .unwrap_or((0.0, 0.0));
+    // Khổ giấy là khổ HIỂN THỊ: trang /Rotate 90/270 phải đảo rộng↔cao (trước đây
+    // bảng Thuộc tính báo 595×842 cho trang đang hiện nằm ngang 842×595).
+    let (w, h) = if pages.first().map_or(false, |p| page_rotate(&doc, *p) % 180 != 0) { (h, w) } else { (w, h) };
     let cat = doc.catalog().ok();
     let tagged = cat
         .map(|c| {
@@ -172,6 +175,21 @@ pub fn read_properties(
         fonts: list_fonts(&doc),
         view: read_view(&doc),
     })
+}
+
+/// /Rotate của trang (kế thừa qua /Pages), chuẩn hoá về 0/90/180/270; giá trị
+/// không phải bội 90 coi như 0.
+fn page_rotate(doc: &Document, pid: ObjectId) -> i64 {
+    let mut cur = Some(pid);
+    for _ in 0..32 {
+        let Some(d) = cur.and_then(|c| doc.get_dictionary(c).ok()) else { break };
+        if let Some(r) = d.get(b"Rotate").ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok().or_else(|| o.as_f32().ok().map(|f| f as i64))) {
+            let r = r.rem_euclid(360);
+            return if r % 90 == 0 { r } else { 0 };
+        }
+        cur = d.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+    }
+    0
 }
 
 fn page_box(doc: &Document, pid: ObjectId) -> Option<[f32; 4]> {
@@ -615,14 +633,18 @@ pub(crate) fn set_info_and_xmp(doc: &mut Document, upd: &DocPropsUpdate) -> Resu
     let meta_id = doc.get_dictionary(rid).ok().and_then(|c| c.get(b"Metadata").ok()).and_then(|o| o.as_reference().ok());
     let Some(mid) = meta_id else { return Ok(()) };
     let Ok(Object::Stream(s)) = doc.get_object(mid) else { return Ok(()) };
-    let xml = String::from_utf8_lossy(&pdfobj::stream_data(s)).into_owned();
+    // Giải mã ĐÚNG bộ mã (UTF-16 BE/LE có BOM, UTF-8) rồi ghi lại bằng chính bộ mã
+    // đó. Trước đây coi mọi XMP là UTF-8: gói UTF-16 thành chuỗi toàn NUL nên
+    // không tìm thấy `</rdf:RDF>` → rơi vào nhánh "dựng gói tối thiểu" và vứt mất
+    // mọi dữ liệu XMP khác (pdfaid, xmpMM, photoshop…) của tệp.
+    let (xml, enc) = decode_xmp(&pdfobj::stream_data(s));
     let new_xml = update_xmp(&xml, upd);
     let mut dict = s.dict.clone();
     dict.remove(b"Filter");
     dict.remove(b"DecodeParms");
     dict.set("Type", Object::Name(b"Metadata".to_vec()));
     dict.set("Subtype", Object::Name(b"XML".to_vec()));
-    let st = Stream::new(dict, new_xml.into_bytes()).with_compression(false);
+    let st = Stream::new(dict, encode_xmp(&new_xml, enc)).with_compression(false);
     doc.objects.insert(mid, Object::Stream(st));
     Ok(())
 }
@@ -632,8 +654,56 @@ pub(crate) fn set_info_and_xmp(doc: &mut Document, upd: &DocPropsUpdate) -> Resu
 fn xmp_text(doc: &Document) -> Option<String> {
     let cat = doc.catalog().ok()?;
     match dict_get(doc, cat, b"Metadata")? {
-        Object::Stream(s) => Some(String::from_utf8_lossy(&pdfobj::stream_data(s)).into_owned()),
+        Object::Stream(s) => Some(decode_xmp(&pdfobj::stream_data(s)).0),
         _ => None,
+    }
+}
+
+/// Bộ mã của gói XMP (spec cho phép UTF-8 / UTF-16 BE / UTF-16 LE).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum XmpEnc {
+    Utf8,
+    /// UTF-8 có BOM EF BB BF ở đầu stream.
+    Utf8Bom,
+    Utf16Be,
+    Utf16Le,
+}
+
+/// Giải mã stream XMP: BOM quyết định; không BOM thì nhận ra UTF-16 qua mẫu
+/// byte NUL của ký tự `<` đầu tiên (00 3C = BE, 3C 00 = LE). BOM đầu stream
+/// được bỏ khỏi chuỗi (ghi lại bởi [`encode_xmp`]).
+fn decode_xmp(b: &[u8]) -> (String, XmpEnc) {
+    let enc = if b.starts_with(&[0xFE, 0xFF]) || b.starts_with(&[0x00, b'<']) {
+        XmpEnc::Utf16Be
+    } else if b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[b'<', 0x00]) {
+        XmpEnc::Utf16Le
+    } else if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        XmpEnc::Utf8Bom
+    } else {
+        XmpEnc::Utf8
+    };
+    match enc {
+        XmpEnc::Utf8 => (String::from_utf8_lossy(b).into_owned(), enc),
+        XmpEnc::Utf8Bom => (String::from_utf8_lossy(&b[3..]).into_owned(), enc),
+        XmpEnc::Utf16Be | XmpEnc::Utf16Le => {
+            let be = enc == XmpEnc::Utf16Be;
+            let body = if b.starts_with(&[0xFE, 0xFF]) || b.starts_with(&[0xFF, 0xFE]) { &b[2..] } else { b };
+            let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+                .collect();
+            (String::from_utf16_lossy(&units), enc)
+        }
+    }
+}
+
+/// Ngược lại của [`decode_xmp`]: UTF-16 luôn kèm BOM (dễ nhận biết nhất cho trình đọc).
+fn encode_xmp(s: &str, enc: XmpEnc) -> Vec<u8> {
+    match enc {
+        XmpEnc::Utf8 => s.as_bytes().to_vec(),
+        XmpEnc::Utf8Bom => [&[0xEF, 0xBB, 0xBF][..], s.as_bytes()].concat(),
+        XmpEnc::Utf16Be => [&[0xFE, 0xFF][..], &s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>()].concat(),
+        XmpEnc::Utf16Le => [&[0xFF, 0xFE][..], &s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()].concat(),
     }
 }
 

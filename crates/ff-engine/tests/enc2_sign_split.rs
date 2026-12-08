@@ -170,14 +170,12 @@ fn split_commands_keep_owner_protection_and_password_flow_unchanged() {
         std::fs::create_dir_all(&dir).unwrap();
 
         let a = split_by_ranges(pdf, &enc, &[(0, 0), (1, 2)], &dir, "r", None).expect("ranges");
-        // Tách theo bookmark vẫn TỪ CHỐI tệp mã hoá (chính sách cũ, có test
-        // robust_malformed khẳng định) — quan trọng là không ghi tệp nào ra.
-        let b = split_by_bookmarks(pdf, &enc, &dir, "b", None).expect_err("bookmark: phải từ chối");
-        assert!(b.to_string().contains("mã hoá"), "{name}: {b}");
+        // Tách theo bookmark nay cũng chạy với tệp owner-only và GIỮ bảo vệ.
+        let b = split_by_bookmarks(pdf, &enc, &dir, "b", None).expect("bookmark");
         // Dung lượng nhỏ → mỗi trang một tệp.
         let c = split_by_size(pdf, &enc, 1, &dir, "s", None).expect("size");
         assert!(!a.is_empty() && !c.is_empty());
-        for f in a.iter().chain(&c) {
+        for f in a.iter().chain(&b).chain(&c) {
             assert_eq!(enc_signature(f).as_deref(), Some(want.as_str()), "{name}: RÒ RỈ bảo vệ {}", f.display());
         }
     }

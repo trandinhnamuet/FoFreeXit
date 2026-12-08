@@ -256,6 +256,11 @@ impl BatchStep {
                         // export_images đặt tên theo tên tệp nguồn → đặt tên tạm đúng stem.
                         let named = std::env::temp_dir().join(format!("ff_batch_{}_{}", std::process::id(), nanos()));
                         std::fs::create_dir_all(&named)?;
+                        // `export_images` ghi `<stem>-p<N>.png` ĐÈ lên tệp có sẵn: 2 tệp
+                        // cùng tên ở 2 thư mục (hoặc chạy lại lô) sẽ mất ảnh của tệp
+                        // trước. Word/Text đã tránh bằng `unique_path` → Ảnh cũng phải
+                        // chọn stem mà chưa có `<stem>-p*.png` nào trong thư mục đích.
+                        let final_stem = unique_image_stem(final_dir, final_stem);
                         let src = named.join(format!("{final_stem}.pdf"));
                         std::fs::copy(input, &src)?;
                         let r = crate::export_images(pdfium, &src, final_dir, dpi.clamp(36.0, 1200.0), None);
@@ -349,6 +354,32 @@ fn unique_path(p: &Path) -> PathBuf {
         }
     }
     p.to_path_buf()
+}
+
+/// Stem chưa bị chiếm bởi ảnh `<stem>-p<N>.png` nào trong `dir`:
+/// "a" → "a (2)" → "a (3)"…
+fn unique_image_stem(dir: &Path, stem: &str) -> String {
+    let taken = |s: &str| -> bool {
+        let prefix = format!("{s}-p");
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok()).any(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.starts_with(&prefix) && n.ends_with(".png")
+                })
+            })
+            .unwrap_or(false)
+    };
+    if !taken(stem) {
+        return stem.to_string();
+    }
+    for i in 2..10000 {
+        let c = format!("{stem} ({i})");
+        if !taken(&c) {
+            return c;
+        }
+    }
+    stem.to_string()
 }
 
 /// Chạy chuỗi `steps` lên từng tệp trong `files`, ghi kết quả vào `out_dir`

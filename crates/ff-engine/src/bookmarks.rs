@@ -35,6 +35,12 @@ pub struct Bookmark {
     pub color: Option<[u8; 3]>,
     /// Nút có con đang mở (Count dương).
     pub open: bool,
+    /// Action KHÁC GoTo/URI (Named, JavaScript, GoToR, Launch, SubmitForm…) mà
+    /// `Bookmark` không có trường riêng, giữ dạng văn bản cú pháp PDF
+    /// (`<< /S /Named /N /NextPage >>`) để UI chuyền qua lại nguyên vẹn rồi
+    /// `write_level` ghi lại. Chỉ dùng khi nút KHÔNG có `uri`/`page_index`
+    /// (người dùng đặt đích mới thì đích mới thắng). None = không có.
+    pub other_action: Option<String>,
     pub children: Vec<Bookmark>,
 }
 
@@ -58,6 +64,7 @@ pub(crate) fn lopdf_err(what: &str, e: impl std::fmt::Display) -> EngineError {
 /// AES-128…) lopdf tự giải mã bằng mật khẩu rỗng và GỠ `/Encrypt` ngay khi
 /// nạp, nên cờ này về `false` và bản ghi ra là bản KHÔNG mã hoá. Dùng
 /// [`crate::pdfobj::load_for_write`] để bắt cả hai trường hợp.
+#[allow(dead_code)] // split_by_bookmarks chuyển sang load_doc_readable (vòng 4); giữ cho luồng ghi cần từ chối tệp mã hoá.
 pub(crate) fn load_doc(input: &Path) -> Result<Document, EngineError> {
     crate::pdfobj::load_for_write(input)
 }
@@ -310,6 +317,12 @@ fn read_item(doc: &Document, pages: &HashMap<ObjectId, u32>, d: &Dictionary, see
         resolve_dest(doc, pages, dst)
     } else if let Ok(a) = d.get(b"A") {
         let (dst, uri, _) = resolve_action(doc, pages, a);
+        // Action không quy được về trang/URI (Named, JavaScript, GoToR, Launch,
+        // GoTo trỏ đích hỏng…): trước đây bị vứt khi UI lưu lại cây vì `Bookmark`
+        // không có chỗ chứa. Giữ nguyên bản để ghi lại.
+        if dst.as_ref().map_or(true, |r| r.page.is_none()) && uri.is_none() {
+            bm.other_action = action_to_text(doc, a);
+        }
         bm.uri = uri;
         dst
     } else {
@@ -449,6 +462,9 @@ fn write_level(
                 EngineError::Pdfium(format!("bookmark \"{}\" trỏ tới trang {} không tồn tại", it.title, p + 1))
             })?;
             d.set("Dest", make_dest(pid, it.fit, it.left, it.top, it.zoom));
+        } else if let Some(a) = it.other_action.as_deref().and_then(text_to_action) {
+            // Không có đích mới → khôi phục action gốc (Named/JS/GoToR/Launch…).
+            d.set("A", Object::Dictionary(a));
         }
         let flags = (it.italic as i64) | ((it.bold as i64) << 1);
         if flags != 0 {
@@ -474,6 +490,217 @@ fn write_level(
         doc.objects.insert(ids[i], Object::Dictionary(d));
     }
     Ok((ids[0], *ids.last().unwrap(), visible))
+}
+
+// ---- Action lạ <-> văn bản cú pháp PDF (cho `Bookmark::other_action`) ----
+
+/// Trần độ dài bản văn một action (JS/filespec lồng nhau không được phình vô hạn).
+const ACTION_TEXT_MAX: usize = 256 * 1024;
+
+/// Dựng chuỗi cú pháp PDF của /A (đã gỡ tham chiếu gián tiếp; stream → chuỗi
+/// hex nội dung đã giải nén, vì /JS thường là stream). None nếu không phải dict
+/// /S hoặc quá lớn. Tham chiếu tới trang bị cắt thành null (tránh kéo cả cây trang).
+fn action_to_text(doc: &Document, action: &Object) -> Option<String> {
+    let a = deref(doc, action).as_dict().ok()?;
+    if a.get(b"S").and_then(|o| o.as_name()).is_err() {
+        return None;
+    }
+    let mut out = String::new();
+    write_obj(doc, &Object::Dictionary(a.clone()), &mut out, 0)?;
+    Some(out)
+}
+
+fn write_name(n: &[u8], out: &mut String) {
+    out.push('/');
+    for &b in n {
+        if b.is_ascii_alphanumeric() || b"-_.+".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("#{b:02X}"));
+        }
+    }
+}
+
+fn write_obj(doc: &Document, o: &Object, out: &mut String, depth: u32) -> Option<()> {
+    if depth > 12 || out.len() > ACTION_TEXT_MAX {
+        return None;
+    }
+    match o {
+        Object::Null => out.push_str("null"),
+        Object::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        Object::Integer(i) => out.push_str(&i.to_string()),
+        Object::Real(r) => out.push_str(&format!("{r}")),
+        Object::Name(n) => write_name(n, out),
+        Object::String(s, _) => hex_into(s, out),
+        Object::Array(a) => {
+            out.push('[');
+            for x in a {
+                out.push(' ');
+                write_obj(doc, x, out, depth + 1)?;
+            }
+            out.push_str(" ]");
+        }
+        Object::Dictionary(d) => {
+            out.push_str("<<");
+            for (k, v) in d.iter() {
+                out.push(' ');
+                write_name(k, out);
+                out.push(' ');
+                write_obj(doc, v, out, depth + 1)?;
+            }
+            out.push_str(" >>");
+        }
+        Object::Stream(s) => hex_into(&crate::pdfobj::stream_data(s), out),
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(t) => {
+                let is_page = t
+                    .as_dict()
+                    .ok()
+                    .and_then(|d| d.get(b"Type").and_then(|o| o.as_name()).ok())
+                    .map_or(false, |n| n == b"Page" || n == b"Pages");
+                if is_page || matches!(t, Object::Reference(_)) {
+                    out.push_str("null");
+                } else {
+                    write_obj(doc, t, out, depth + 1)?;
+                }
+            }
+            Err(_) => out.push_str("null"),
+        },
+    }
+    Some(())
+}
+
+fn hex_into(s: &[u8], out: &mut String) {
+    out.push('<');
+    for b in s {
+        out.push_str(&format!("{b:02X}"));
+    }
+    out.push('>');
+}
+
+/// Ngược lại của [`action_to_text`]. None nếu văn bản hỏng hoặc không phải dict có /S
+/// (dữ liệu đến từ UI nên không tin: mọi lỗi cú pháp → bỏ action, không panic).
+fn text_to_action(text: &str) -> Option<Dictionary> {
+    let mut p = ActParser { b: text.as_bytes(), i: 0 };
+    match p.value(0)? {
+        Object::Dictionary(d) if d.get(b"S").and_then(|o| o.as_name()).is_ok() => Some(d),
+        _ => None,
+    }
+}
+
+struct ActParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl ActParser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn eat(&mut self, s: &[u8]) -> bool {
+        self.ws();
+        if self.b[self.i..].starts_with(s) {
+            self.i += s.len();
+            true
+        } else {
+            false
+        }
+    }
+    fn name(&mut self) -> Option<Vec<u8>> {
+        self.ws();
+        if self.b.get(self.i) != Some(&b'/') {
+            return None;
+        }
+        self.i += 1;
+        let mut out = Vec::new();
+        while let Some(&c) = self.b.get(self.i) {
+            if c.is_ascii_whitespace() || b"/[]<>".contains(&c) {
+                break;
+            }
+            if c == b'#' {
+                let h = std::str::from_utf8(self.b.get(self.i + 1..self.i + 3)?).ok()?;
+                out.push(u8::from_str_radix(h, 16).ok()?);
+                self.i += 3;
+            } else {
+                out.push(c);
+                self.i += 1;
+            }
+        }
+        Some(out)
+    }
+    fn value(&mut self, depth: u32) -> Option<Object> {
+        if depth > 16 {
+            return None;
+        }
+        self.ws();
+        match *self.b.get(self.i)? {
+            b'/' => self.name().map(Object::Name),
+            b'<' if self.b.get(self.i + 1) == Some(&b'<') => {
+                self.i += 2;
+                let mut d = Dictionary::new();
+                loop {
+                    if self.eat(b">>") {
+                        break;
+                    }
+                    let k = self.name()?;
+                    let v = self.value(depth + 1)?;
+                    d.set(k, v);
+                }
+                Some(Object::Dictionary(d))
+            }
+            b'<' => {
+                self.i += 1;
+                let mut bytes = Vec::new();
+                let mut hi: Option<u8> = None;
+                loop {
+                    let c = *self.b.get(self.i)?;
+                    self.i += 1;
+                    if c == b'>' {
+                        break;
+                    }
+                    if c.is_ascii_whitespace() {
+                        continue;
+                    }
+                    let v = (c as char).to_digit(16)? as u8;
+                    match hi.take() {
+                        Some(h) => bytes.push(h << 4 | v),
+                        None => hi = Some(v),
+                    }
+                }
+                if let Some(h) = hi {
+                    bytes.push(h << 4);
+                }
+                Some(Object::String(bytes, StringFormat::Hexadecimal))
+            }
+            b'[' => {
+                self.i += 1;
+                let mut a = Vec::new();
+                while !self.eat(b"]") {
+                    a.push(self.value(depth + 1)?);
+                }
+                Some(Object::Array(a))
+            }
+            _ => {
+                let start = self.i;
+                while self.i < self.b.len() && !self.b[self.i].is_ascii_whitespace() && !b"/[]<>".contains(&self.b[self.i]) {
+                    self.i += 1;
+                }
+                let t = std::str::from_utf8(&self.b[start..self.i]).ok()?;
+                match t {
+                    "null" => Some(Object::Null),
+                    "true" => Some(Object::Boolean(true)),
+                    "false" => Some(Object::Boolean(false)),
+                    _ => t
+                        .parse::<i64>()
+                        .map(Object::Integer)
+                        .or_else(|_| t.parse::<f32>().map(Object::Real))
+                        .ok(),
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn make_dest(page: ObjectId, fit: bool, left: Option<f32>, top: Option<f32>, zoom: Option<f32>) -> Object {

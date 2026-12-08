@@ -125,6 +125,17 @@ pub fn extract_text(
     Ok(all_page_text(&text))
 }
 
+/// Chủ tài liệu có cho phép SAO CHÉP/trích text (cờ /P bit 5) hay không. Tệp không
+/// mã hoá → true.
+///
+/// [`extract_text`] / [`search`] / [`page_char_boxes`] CỐ Ý bỏ qua cờ này: người dùng
+/// xem tài liệu của chính mình vẫn cần tìm kiếm + chọn chữ trên màn hình. Hàm này chỉ
+/// CUNG CẤP thông tin để luồng XUẤT chữ ra ngoài (Lưu .txt/DOCX, chép vào clipboard,
+/// gửi cho AI…) tự quyết định có tôn trọng quyền hay không — không đổi hành vi trích.
+pub fn text_copy_allowed(pdfium: &Pdfium, input: &Path) -> bool {
+    crate::docprops::read_security(Some(pdfium), input).map_or(true, |s| s.allow_copy)
+}
+
 /// Hộp ký tự rút gọn — chỉ để quyết định ngắt dòng / dấu cách.
 #[derive(Clone, Copy)]
 struct Geo {

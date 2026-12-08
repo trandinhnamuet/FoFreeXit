@@ -884,6 +884,14 @@ fn stash_non_widget_annots(doc: &mut Document) -> usize {
 /// Trả các chú thích đã cất (xem [`stash_non_widget_annots`]) về /Annots của trang trong tệp đã flatten.
 fn restore_stashed_annots(path: &Path) -> Result<(), EngineError> {
     let mut doc = Document::load(path).map_err(|e| EngineError::Pdfium(format!("flatten: đọc lại kết quả: {e}")))?;
+    restore_stashed_annots_doc(&mut doc);
+    doc.save(path).map_err(|e| EngineError::Pdfium(format!("flatten: ghi lại chú thích: {e}")))?;
+    Ok(())
+}
+
+/// Phần việc của [`restore_stashed_annots`] trên một Document đã nạp (đường có
+/// mật khẩu làm hoàn toàn trong bộ nhớ nên không có đường dẫn tệp).
+fn restore_stashed_annots_doc(doc: &mut Document) {
     let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
     for pid in pages {
         let Ok(p) = doc.get_dictionary_mut(pid) else { continue };
@@ -895,9 +903,7 @@ fn restore_stashed_annots(path: &Path) -> Result<(), EngineError> {
         cur.append(&mut others);
         p.set("Annots", Object::Array(cur));
     }
-    crate::pdfobj::sync_max_id(&mut doc);
-    doc.save(path).map_err(|e| EngineError::Pdfium(format!("flatten: ghi lại chú thích: {e}")))?;
-    Ok(())
+    crate::pdfobj::sync_max_id(doc);
 }
 
 /// Bản tạm của `input` đã dựng appearance còn thiếu và cất chú thích không phải widget, hoặc None nếu
@@ -946,6 +952,15 @@ pub fn flatten_form(
     output: &Path,
     password: Option<&str>,
 ) -> Result<(), EngineError> {
+    // File có mật khẩu: lopdf không sửa được trực tiếp nên trước đây BỎ QUA bước cất
+    // chú thích → Link/Highlight/ghi chú bị PDFium xoá sạch (đường không mật khẩu
+    // thì giữ). Nay giải mã trong bộ nhớ, làm cùng quy trình rồi áp lại mã hoá.
+    // None = không làm được (qpdf lỗi, không có gì cần cất…) → đi đường cũ bên dưới.
+    if let Some(pw) = password {
+        if let Some(r) = flatten_form_locked(pdfium, input, output, pw) {
+            return r;
+        }
+    }
     // Bước phụ trợ, best-effort: lopdf lỗi/panic trên file lạ thì flatten file gốc.
     let prepared = if password.is_none() {
         std::panic::catch_unwind(|| prepare_for_flatten(input)).ok().flatten()
@@ -970,6 +985,106 @@ pub fn flatten_form(
     result
 }
 
+/// Flatten form cho tệp CÓ MẬT KHẨU mở (`password`), giữ chú thích không phải widget
+/// như đường không mật khẩu: giải mã bằng qpdf TRONG BỘ NHỚ (bản rõ không ra đĩa
+/// trong lúc PDFium/lopdf làm việc) → dựng appearance thiếu + cất chú thích →
+/// PDFium flatten từ bytes → trả chú thích + dọn rác form → áp lại NGUYÊN lớp mã
+/// hoá của tệp gốc (cùng thuật toán/quyền/mật khẩu) bằng `--copy-encryption`.
+/// Chỉ bản rõ cuối cùng được ghi tạm 1 lần (qpdf không đọc stdin), xoá ngay.
+///
+/// Trả None nếu không cần/không làm được (để caller flatten tệp gốc như cũ): không
+/// giải mã được (sai mật khẩu → PDFium sẽ báo lỗi chuẩn), không có chú thích nào
+/// để cất và không có appearance cần dựng, lopdf/PDFium lỗi trên tệp lạ.
+fn flatten_form_locked(
+    pdfium: &pdfium_render::prelude::Pdfium,
+    input: &Path,
+    output: &Path,
+    password: &str,
+) -> Option<Result<(), EngineError>> {
+    let plain = crate::qpdf::decrypt_to_memory(input, password).ok()?;
+    let protection = crate::qpdf::source_protection(input);
+    let flat = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<Vec<u8>> {
+        let mut doc = Document::load_mem(&plain).ok()?;
+        let built = generate_missing_appearances(&mut doc);
+        let stashed = stash_non_widget_annots(&mut doc);
+        if built == 0 && stashed == 0 {
+            return None;
+        }
+        crate::pdfobj::sync_max_id(&mut doc);
+        let mut prepped = Vec::new();
+        doc.save_to(&mut prepped).ok()?;
+        let pdf = pdfium.load_pdf_from_byte_slice(&prepped, None).ok()?;
+        for mut page in pdf.pages().iter() {
+            page.flatten().ok()?;
+        }
+        let flattened = pdf.save_to_bytes().ok()?;
+        let mut doc = Document::load_mem(&flattened).ok()?;
+        if stashed > 0 {
+            restore_stashed_annots_doc(&mut doc);
+        }
+        // Dọn rác form (best-effort như đường thường: None = giữ nguyên).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| strip_form_leftovers_doc(&mut doc)));
+        crate::pdfobj::sync_max_id(&mut doc);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).ok()?;
+        Some(out)
+    }))
+    .ok()
+    .flatten()?;
+    Some(write_reencrypted(input, output, password, &protection, &flat))
+}
+
+/// Ghi `plain` ra `output`, áp lại mã hoá của `source` nếu nó có (xem [`flatten_form_locked`]).
+fn write_reencrypted(
+    source: &Path,
+    output: &Path,
+    password: &str,
+    protection: &crate::qpdf::SourceProtection,
+    plain: &[u8],
+) -> Result<(), EngineError> {
+    let werr = |e: std::io::Error| EngineError::Pdfium(format!("form flatten save: {e}"));
+    if matches!(protection, crate::qpdf::SourceProtection::Plain) {
+        return std::fs::write(output, plain).map_err(werr);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("ff_flatten_enc_{}_{nanos}.pdf", std::process::id()));
+    let mut staged = output.as_os_str().to_os_string();
+    staged.push(".ffenc.tmp");
+    let staged = std::path::PathBuf::from(staged);
+    let result = (|| {
+        std::fs::write(&tmp, plain).map_err(werr)?;
+        let qpdf = crate::qpdf::find_qpdf()?;
+        let arg = |p: &Path| {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
+        let out = std::process::Command::new(qpdf)
+            .arg(format!("--copy-encryption={}", arg(source)))
+            .arg(format!("--encryption-file-password={password}"))
+            .arg("--")
+            .arg(arg(&tmp))
+            .arg(arg(&staged))
+            .output()
+            .map_err(|e| EngineError::Pdfium(format!("chạy qpdf thất bại: {e}")))?;
+        // 0 = OK, 3 = OK có cảnh báo.
+        if !matches!(out.status.code(), Some(0) | Some(3)) {
+            return Err(EngineError::Pdfium(format!(
+                "áp lại mã hoá cho tệp flatten: {}",
+                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")
+            )));
+        }
+        std::fs::rename(&staged, output).map_err(werr)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    result
+}
+
 /// Dọn rác form sau khi PDFium flatten.
 ///
 /// PDFium gỡ widget khỏi /Annots và làm rỗng /AcroForm /Fields, nhưng KHÔNG
@@ -985,6 +1100,14 @@ fn strip_form_leftovers(path: &Path) -> Option<()> {
         return None;
     }
     let mut doc = Document::load_mem(&raw).ok()?;
+    strip_form_leftovers_doc(&mut doc)?;
+    doc.save(path).ok()?;
+    Some(())
+}
+
+/// Phần việc của [`strip_form_leftovers`] trên Document đã nạp. None = không
+/// đụng gì (còn field tương tác / không có AcroForm).
+fn strip_form_leftovers_doc(doc: &mut Document) -> Option<()> {
     let root = doc.trailer.get(b"Root").and_then(Object::as_reference).ok()?;
     let acro_ref = doc.get_dictionary(root).ok()?.get(b"AcroForm").ok()?.as_reference().ok();
     let acro = match acro_ref {
@@ -1030,7 +1153,7 @@ fn strip_form_leftovers(path: &Path) -> Option<()> {
         .map(|(id, _)| *id)
         .collect();
     if !dead.is_empty() {
-        crate::sanitize::scrub_references(&mut doc, &dead);
+        crate::sanitize::scrub_references(doc, &dead);
     }
     // Widget còn sót trong /Annots (không còn field nào thì cũng không còn ô
     // nhập nữa) — qpdf báo "widget not reachable from /AcroForm" nếu để lại.
@@ -1075,8 +1198,7 @@ fn strip_form_leftovers(path: &Path) -> Option<()> {
         }
     }
     doc.prune_objects();
-    crate::pdfobj::sync_max_id(&mut doc);
-    doc.save(path).ok()?;
+    crate::pdfobj::sync_max_id(doc);
     Some(())
 }
 

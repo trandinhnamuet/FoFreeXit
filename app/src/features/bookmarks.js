@@ -33,7 +33,9 @@
   };
 
   // ---------------- Mô hình cây ----------------
-  const FIELDS = ["title", "pageIndex", "uri", "left", "top", "zoom", "fit", "bold", "italic", "color", "open"];
+  // otherAction: action Named/JavaScript/GoToR/Launch (cú pháp PDF) mà UI không sửa được —
+  // vẫn PHẢI mang theo qua clone cây, nếu không lưu lại sẽ làm mất nó.
+  const FIELDS = ["title", "pageIndex", "uri", "left", "top", "zoom", "fit", "bold", "italic", "color", "open", "otherAction"];
   function withIds(list) {
     return (list || []).map((n) => {
       const o = { _id: bm.seq++ };
@@ -469,7 +471,7 @@
     const f = id != null ? find(id) : null;
     if (!f) return;
     const v = currentView();
-    change(() => { Object.assign(f.node, { pageIndex: v.pageIndex, top: v.top, left: null, zoom: null, fit: false, uri: null }); });
+    change(() => { Object.assign(f.node, { pageIndex: v.pageIndex, top: v.top, left: null, zoom: null, fit: false, uri: null, otherAction: null }); });
     $("status").textContent = t("bm.destSet", { n: v.pageIndex + 1 });
   }
 
@@ -747,13 +749,13 @@
       if (url) {
         const u = normalizeUrl(q("#bmpUrl").value);
         if (!u) { q("#bmpErr").textContent = t("lnk.errUrl"); return; }
-        upd = { uri: u, pageIndex: null, top: null, left: null, zoom: null, fit: false };
+        upd = { uri: u, pageIndex: null, top: null, left: null, zoom: null, fit: false, otherAction: null };
       } else {
         const p = parseInt(q("#bmpPage").value, 10);
         if (!(p >= 1 && p <= N)) { q("#bmpErr").textContent = t("lnk.errPage", { n: N }); return; }
         const fit = q("#bmpView").value === "fit";
         const samePage = n.pageIndex === p - 1;
-        upd = { uri: null, pageIndex: p - 1, fit, top: fit || !samePage ? null : n.top, left: samePage ? n.left : null, zoom: samePage ? n.zoom : null };
+        upd = { uri: null, otherAction: null, pageIndex: p - 1, fit, top: fit || !samePage ? null : n.top, left: samePage ? n.left : null, zoom: samePage ? n.zoom : null };
       }
       const col = unhex(q("#bmpColor").value);
       closeModal();

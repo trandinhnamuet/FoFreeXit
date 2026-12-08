@@ -150,6 +150,24 @@ fn shift_tree(items: &[Bookmark], a: u16, b: u16) -> Vec<Bookmark> {
         .collect()
 }
 
+/// Nạp tài liệu để ĐỌC outline: xem ghi chú ở [`split_by_bookmarks`].
+fn load_outline_doc(input: &Path, password: Option<&str>) -> Result<Document, EngineError> {
+    match crate::bookmarks::load_doc_readable(input) {
+        Ok(d) => Ok(d),
+        Err(e) => {
+            // Còn khoá: thử bằng mật khẩu người dùng (bản rõ chỉ nằm trong bộ nhớ).
+            // Sai mật khẩu/không giải được → trả lỗi gốc ("mã hoá…").
+            match password.filter(|p| !p.is_empty()) {
+                Some(pw) => crate::qpdf::decrypt_to_memory(input, pw)
+                    .ok()
+                    .and_then(|bytes| Document::load_mem(&bytes).ok())
+                    .ok_or(e),
+                None => Err(e),
+            }
+        }
+    }
+}
+
 /// Tách theo bookmark cấp cao nhất: mỗi bookmark (có trang đích) một tệp,
 /// từ trang của nó tới trước trang của bookmark kế tiếp; các trang trước
 /// bookmark đầu tiên gộp vào tệp đầu. Tên tệp = tiêu đề (đã làm sạch); mỗi tệp
@@ -161,14 +179,16 @@ pub fn split_by_bookmarks(
     base_name: &str,
     password: Option<&str>,
 ) -> Result<Vec<PathBuf>, EngineError> {
-    // load_doc (KHÔNG phải pdfobj::load) để từ chối tài liệu còn mã hoá: lopdf
-    // không giải mã, nên đọc outline của tệp có mật khẩu chủ sở hữu trả về
-    // tiêu đề là BẢN MÃ — tên tệp phần tách thành ký tự rác và /Dest giải sai
-    // → trang rơi nhầm phần. Thà báo lỗi rõ còn hơn tách sai âm thầm.
-    // (Có thể nới sang `load_doc_readable` vì `build_document` nay đã áp lại
-    // mã hoá cho từng phần — cần sửa luôn robust_malformed::
-    // split_by_bookmarks_refuses_encrypted_document, đang khẳng định từ chối.)
-    let doc = crate::bookmarks::load_doc(input)?;
+    // Đọc outline bằng bản ĐÃ GIẢI MÃ: lopdf thô không giải mã được mọi thuật toán,
+    // nên đọc thẳng tệp mã hoá cho tiêu đề là BẢN MÃ (tên tệp rác, /Dest sai →
+    // trang rơi nhầm phần). Trước đây vì vậy từ chối mọi tài liệu mã hoá; nay:
+    //  * chỉ có mật khẩu CHỦ (mở xem không cần mật khẩu): `load_doc_readable`
+    //    giải mã đúng (kể cả AES-256 nhờ qpdf) — `build_document` đã áp lại lớp
+    //    bảo vệ cho từng phần, `set_outline` ghi outline vào phần đó cũng giữ
+    //    mã hoá (Writer), nên các tệp tách ra giữ bảo vệ như mọi lệnh tách khác;
+    //  * có mật khẩu MỞ tài liệu: cần `password` người dùng đã nhập (giải mã
+    //    trong bộ nhớ); không có thì vẫn từ chối rõ ràng như trước.
+    let doc = load_outline_doc(input, password)?;
     let count = doc.get_pages().len() as u32;
     let tree = read_outline_doc(&doc);
     drop(doc);

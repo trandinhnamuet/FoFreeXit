@@ -373,7 +373,17 @@ pub(crate) fn find_family_font_bytes(family: &str, bold: bool, italic: bool) -> 
 /// tự. `measure(c)` trả bề rộng 1 ký tự theo pt (đã nhân cỡ chữ). Dòng rỗng
 /// (từ `\n\n`) được GIỮ trong kết quả để caller giữ nhịp baseline.
 pub(crate) fn wrap_lines(text: &str, max_width: f32, measure: &dyn Fn(char) -> f32) -> Vec<String> {
-    let width_of = |s: &str| s.chars().map(measure).sum::<f32>();
+    // TUYẾN TÍNH theo độ dài văn bản. Bản cũ đo lại TOÀN BỘ dòng hiện tại cho từng
+    // từ (và cả mảnh khi cắt từ dài) → O(n × độ dài dòng); với font Unicode nhúng
+    // mỗi lần đo là một lần tra cmap nên 45k ký tự mất ~45 s (debug). Nay:
+    //  1. nhớ bề rộng từng ký tự đã đo (`measure` thuần theo ký tự) — chỉ gọi
+    //     `measure` một lần cho mỗi ký tự KHÁC NHAU;
+    //  2. giữ bề rộng dòng đang dựng (`line_w`) cộng dồn, không đo lại.
+    // `line_w` cộng theo ĐÚNG thứ tự ký tự như `sum()` trên cả dòng nên kết quả
+    // so sánh với `limit` y hệt bản cũ (không lệch dấu phẩy động → không đổi chỗ ngắt).
+    let cache: std::cell::RefCell<std::collections::HashMap<char, f32>> = Default::default();
+    let m = |c: char| -> f32 { *cache.borrow_mut().entry(c).or_insert_with(|| measure(c)) };
+    let width_of = |s: &str| s.chars().map(m).sum::<f32>();
     // Nới 2% để tránh bẻ sớm vì sai số đo (không kerning).
     let limit = max_width.max(1.0) * 1.02;
     let mut out = Vec::new();
@@ -384,26 +394,38 @@ pub(crate) fn wrap_lines(text: &str, max_width: f32, measure: &dyn Fn(char) -> f
             continue;
         }
         let mut line = String::new();
+        let mut line_w = 0.0f32; // == width_of(&line)
         for word in words {
-            let candidate_extra = if line.is_empty() { width_of(word) } else { measure(' ') + width_of(word) };
-            if !line.is_empty() && width_of(&line) + candidate_extra > limit {
+            let ww = width_of(word);
+            let candidate_extra = if line.is_empty() { ww } else { m(' ') + ww };
+            if !line.is_empty() && line_w + candidate_extra > limit {
                 out.push(std::mem::take(&mut line));
+                line_w = 0.0;
             }
-            if line.is_empty() && width_of(word) > limit {
+            if line.is_empty() && ww > limit {
                 // Từ đơn quá dài: cắt theo ký tự.
                 let mut piece = String::new();
+                let mut piece_w = 0.0f32;
                 for ch in word.chars() {
-                    if !piece.is_empty() && width_of(&piece) + measure(ch) > limit {
+                    let cw = m(ch);
+                    if !piece.is_empty() && piece_w + cw > limit {
                         out.push(std::mem::take(&mut piece));
+                        piece_w = 0.0;
                     }
                     piece.push(ch);
+                    piece_w += cw;
                 }
                 line = piece;
+                line_w = piece_w;
             } else {
                 if !line.is_empty() {
                     line.push(' ');
+                    line_w += m(' ');
                 }
                 line.push_str(word);
+                for ch in word.chars() {
+                    line_w += m(ch);
+                }
             }
         }
         if !line.is_empty() {
@@ -551,5 +573,103 @@ mod tests {
         let lines = wrap_lines("abcdefgh", 30.0, &m);
         // limit 30*1.02 → 3 ký tự/dòng
         assert_eq!(lines, vec!["abc".to_string(), "def".to_string(), "gh".to_string()]);
+    }
+
+    /// Bản cũ (O(n²)) giữ lại làm chuẩn để so khớp từng chữ với bản tuyến tính.
+    fn wrap_lines_reference(text: &str, max_width: f32, measure: &dyn Fn(char) -> f32) -> Vec<String> {
+        let width_of = |s: &str| s.chars().map(measure).sum::<f32>();
+        let limit = max_width.max(1.0) * 1.02;
+        let mut out = Vec::new();
+        for para in text.split('\n') {
+            let words: Vec<&str> = para.split_whitespace().collect();
+            if words.is_empty() {
+                out.push(String::new());
+                continue;
+            }
+            let mut line = String::new();
+            for word in words {
+                let candidate_extra = if line.is_empty() { width_of(word) } else { measure(' ') + width_of(word) };
+                if !line.is_empty() && width_of(&line) + candidate_extra > limit {
+                    out.push(std::mem::take(&mut line));
+                }
+                if line.is_empty() && width_of(word) > limit {
+                    let mut piece = String::new();
+                    for ch in word.chars() {
+                        if !piece.is_empty() && width_of(&piece) + measure(ch) > limit {
+                            out.push(std::mem::take(&mut piece));
+                        }
+                        piece.push(ch);
+                    }
+                    line = piece;
+                } else {
+                    if !line.is_empty() {
+                        line.push(' ');
+                    }
+                    line.push_str(word);
+                }
+            }
+            if !line.is_empty() {
+                out.push(line);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn wrap_golden_matches_reference_on_varied_input() {
+        // Bề rộng không đều (kiểu Helvetica) + ký tự có dấu rộng khác → thử cả
+        // chỗ ngắt sát ngưỡng, từ dài phải cắt, dòng trống, nhiều khoảng trắng.
+        let m = |c: char| -> f32 {
+            match c {
+                ' ' => 2.78,
+                'i' | 'l' | 'j' | '.' | ',' => 2.22,
+                'm' | 'w' | 'M' | 'W' => 8.33,
+                c if (c as u32) > 127 => 5.61,
+                c if c.is_ascii_uppercase() => 6.67,
+                _ => 5.56,
+            }
+        };
+        let samples = [
+            "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs.",
+            "Tiếng Việt có dấu: đường người Việt Nam\n\nđoạn hai   nhiều   khoảng   trắng\r\nxuống dòng",
+            "supercalifragilisticexpialidocious_and_then_some_more_without_any_break_at_all end",
+            "a b c d e f g h i j k l m n o p q r s t u v w x y z",
+            "",
+            "\n\n\n",
+        ];
+        for text in samples {
+            for width in [1.0f32, 10.0, 33.3, 60.0, 99.9, 150.0, 301.0, 1000.0] {
+                assert_eq!(wrap_lines(text, width, &m), wrap_lines_reference(text, width, &m), "width {width}: {text:?}");
+            }
+        }
+        // Văn bản lớn giả ngẫu nhiên (LCG) — nhiều ranh giới sát ngưỡng.
+        let mut seed = 0x2545F491u32;
+        let mut big = String::new();
+        for _ in 0..4000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let len = 1 + (seed >> 24) as usize % 12;
+            for k in 0..len {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                big.push(char::from_u32(0x61 + (seed >> 20) % 26 + if k % 5 == 4 { 0 } else { 0 }).unwrap());
+            }
+            big.push(if seed % 17 == 0 { '\n' } else { ' ' });
+        }
+        for width in [47.0f32, 120.5, 333.3, 500.0] {
+            assert_eq!(wrap_lines(&big, width, &m), wrap_lines_reference(&big, width, &m), "big width {width}");
+        }
+    }
+
+    #[test]
+    fn wrap_calls_measure_once_per_distinct_char() {
+        // Đo từng ký tự khác nhau đúng 1 lần dù văn bản dài (cơ chế khiến nó tuyến tính).
+        let calls = std::cell::Cell::new(0usize);
+        let m = |_c: char| {
+            calls.set(calls.get() + 1);
+            5.0
+        };
+        let text = "abc def ghi ".repeat(5000);
+        let lines = wrap_lines(&text, 200.0, &m);
+        assert!(lines.len() > 100);
+        assert!(calls.get() <= 10, "measure bị gọi {} lần", calls.get());
     }
 }

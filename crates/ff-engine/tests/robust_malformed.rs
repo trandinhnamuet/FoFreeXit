@@ -269,9 +269,11 @@ fn cropbox_disjoint_from_mediabox_still_renders() {
 
 // ---------------------------------------------------------------- 5. tách tệp còn mã hoá
 
-/// Tệp mã hoá (mật khẩu chủ sở hữu rỗng user password) vẫn mở xem được, nhưng
-/// lopdf KHÔNG giải mã: tách theo bookmark phải báo lỗi rõ thay vì tạo ra tệp
-/// tên rác với ranh giới trang sai.
+/// Tệp mã hoá CHỈ có mật khẩu chủ sở hữu vẫn mở xem được; lopdf KHÔNG tự giải mã
+/// mọi thuật toán, nên outline phải đọc qua bản giải mã (không được ra tên tệp rác
+/// / ranh giới trang sai). Từ vòng 4: tách ĐƯỢC, tên theo tiêu đề thật, các phần
+/// giữ mã hoá (xem thêm fix4_split_text.rs); tệp cần mật khẩu MỞ mà không có mật
+/// khẩu vẫn bị từ chối rõ ràng.
 #[test]
 fn split_by_bookmarks_refuses_encrypted_document() {
     let pdf = pdfium();
@@ -295,10 +297,26 @@ fn split_by_bookmarks_refuses_encrypted_document() {
     }
     let dir = tmp_dir("split_enc");
 
-    let err = ff_engine::split_by_bookmarks(&pdf, &enc, &dir, "base", None)
-        .expect_err("tách tệp mã hoá phải báo lỗi");
-    assert!(err.to_string().contains("mã hoá"), "thông báo lỗi khó hiểu: {err}");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "đã ghi ra tệp dù lỗi");
+    let outs = ff_engine::split_by_bookmarks(&pdf, &enc, &dir, "base", None).expect("tách tệp owner-only");
+    let enc_names: Vec<String> = outs
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(enc_names, ["Phan mot.pdf", "Phan hai.pdf"], "tên phải là tiêu đề thật, không phải bản mã");
+    for o in &outs {
+        let raw = std::fs::read(o).unwrap();
+        assert!(raw.windows(8).any(|w| w == b"/Encrypt"), "phần tách phải giữ mã hoá: {}", o.display());
+    }
+
+    // Có mật khẩu MỞ tài liệu mà không đưa mật khẩu → vẫn từ chối, không ghi tệp.
+    let locked = write_tmp("encrypted_user.pdf", b"");
+    if ff_engine::encrypt_with_password(&plain, &locked, "mo-tai-lieu", "chu-so-huu").is_ok() {
+        let dir_l = tmp_dir("split_enc_locked");
+        let err = ff_engine::split_by_bookmarks(&pdf, &locked, &dir_l, "base", None)
+            .expect_err("tách tệp cần mật khẩu mở phải báo lỗi");
+        assert!(err.to_string().contains("mã hoá"), "thông báo lỗi khó hiểu: {err}");
+        assert_eq!(std::fs::read_dir(&dir_l).unwrap().count(), 0, "đã ghi ra tệp dù lỗi");
+    }
 
     // Bản KHÔNG mã hoá vẫn tách bình thường, tên tệp theo tiêu đề thật.
     let dir2 = tmp_dir("split_plain");

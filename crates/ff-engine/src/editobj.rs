@@ -215,6 +215,44 @@ fn raw_rgba(obj: &PdfPageObject<'_>) -> Result<RgbaImage, EngineError> {
     Ok(img.to_rgba8())
 }
 
+/// Ảnh RGBA GỒM kênh alpha thật (SMask / Mask đã áp). `get_raw_image` chỉ trả
+/// RGB thô, KHÔNG mang mask → chữ ký PNG nền trong suốt (SMask) sau Crop /
+/// SetOpacity bị nướng lại thành khối đục (đã đo: vùng trong suốt hiện màu RGB
+/// ẩn thay vì nền trang). Lấy alpha từ bản "rendered" của PDFium: tạm đặt ma
+/// trận về hình chữ nhật w×h trục thẳng (bản rendered theo hướng điểm ảnh gốc,
+/// độc lập xoay/lật), đọc xong khôi phục ma trận.
+fn rgba_with_mask(obj: &mut PdfPageObject<'_>, document: &PdfDocument<'_>) -> Result<(RgbaImage, bool), EngineError> {
+    let mut src = raw_rgba(obj)?;
+    let (w, h) = src.dimensions();
+    let m = obj.matrix().map_err(err)?;
+    let processed = {
+        obj.reset_matrix(PdfMatrix::new(w as f32, 0.0, 0.0, h as f32, 0.0, 0.0)).map_err(err)?;
+        let r = obj
+            .as_image_object()
+            .ok_or_else(|| EngineError::Pdfium("object không phải ảnh".into()))
+            .and_then(|i| {
+                i.get_processed_image_with_size(document, w as i32, h as i32)
+                    .map_err(|e| EngineError::Pdfium(format!("đọc ảnh đã áp mask: {e}")))
+            })
+            .map(|d| d.to_rgba8());
+        obj.reset_matrix(m).map_err(err)?;
+        r
+    };
+    // Trả kèm cờ "đã lấy được alpha từ mask" để caller khỏi nướng độ đục lần 2.
+    let mut masked = false;
+    if let Ok(p) = processed {
+        // Chỉ dùng khi đúng lưới điểm ảnh gốc VÀ thật sự có điểm không đục (ảnh
+        // không mask → alpha toàn 255: giữ nguyên RGBA thô).
+        if p.dimensions() == (w, h) && p.pixels().any(|q| q.0[3] < 255) {
+            for (d, q) in src.pixels_mut().zip(p.pixels()) {
+                d.0[3] = q.0[3];
+            }
+            masked = true;
+        }
+    }
+    Ok((src, masked))
+}
+
 /// Cắt ảnh: giữ phần giao của `keep` (điểm PDF trên trang) với ảnh. Điểm ảnh
 /// ngoài vùng giữ bị bỏ HẲN khỏi file (mã hoá lại), ma trận đặt lại để phần
 /// còn lại nằm đúng vị trí cũ (ảnh xoay/lật vẫn đúng: quy về không gian ảnh).
@@ -238,7 +276,7 @@ pub(crate) fn crop_image(
     let v0 = clamp(pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min));
     let v1 = clamp(pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max));
 
-    let src = raw_rgba(obj)?;
+    let (src, masked) = rgba_with_mask(obj, document)?;
     let (w, h) = src.dimensions();
     // Hàng 0 của dữ liệu ảnh = MÉP TRÊN (v = 1) của không gian ảnh.
     let px0 = (u0 * w as f32).floor() as u32;
@@ -253,7 +291,8 @@ pub(crate) fn crop_image(
     }
     let mut cropped = image::imageops::crop_imm(&src, px0, py0, px1 - px0, py1 - py0).to_image();
     // Điểm ảnh thô không mang SMask → giữ độ đục đã đặt trước đó (nướng lại).
-    if let Some(op) = image_opacity(obj, document).filter(|o| *o < 0.995) {
+    // (đã có mask thì alpha thật đã nằm trong `src` — không nhân độ đục lần nữa).
+    if let Some(op) = image_opacity(obj, document).filter(|o| !masked && *o < 0.995) {
         let a = (op * 255.0).round() as u16;
         for p in cropped.pixels_mut() {
             p.0[3] = ((p.0[3] as u16 * a + 127) / 255) as u8;
@@ -276,13 +315,22 @@ pub(crate) fn crop_image(
 /// Độ mờ 0..1 cho object. Text/path: alpha của màu tô + màu viền (PDFium
 /// ghi ExtGState ca/CA). Ảnh: nướng alpha vào điểm ảnh (SMask) khi mã hoá
 /// lại — alpha mới = alpha điểm ảnh gốc × độ mờ.
-pub(crate) fn set_opacity(obj: &mut PdfPageObject<'_>, opacity: f32) -> Result<(), EngineError> {
+pub(crate) fn set_opacity(
+    obj: &mut PdfPageObject<'_>,
+    opacity: f32,
+    document: &PdfDocument<'_>,
+) -> Result<(), EngineError> {
     let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
     if obj.object_type() == PdfPageObjectType::Image {
-        let src = raw_rgba(obj)?;
+        let (src, _) = rgba_with_mask(obj, document)?;
         let mut out = src.clone();
+        // Độ mờ là giá trị TUYỆT ĐỐI: chuẩn hoá alpha mask về max = 255 (bỏ độ mờ
+        // đã nướng lần trước) rồi mới nhân `a` — giữ nguyên hình dạng trong suốt
+        // từng điểm của SMask gốc mà không cộng dồn 50% × 50% = 25%.
+        let max_a = out.pixels().map(|p| p.0[3] as u32).max().unwrap_or(255).max(1);
         for p in out.pixels_mut() {
-            p.0[3] = ((p.0[3] as u16 * a as u16 + 127) / 255) as u8;
+            let norm = (p.0[3] as u32 * 255 + max_a / 2) / max_a;
+            p.0[3] = ((norm * a as u32 + 127) / 255) as u8;
         }
         let m = obj.matrix().map_err(err)?;
         {

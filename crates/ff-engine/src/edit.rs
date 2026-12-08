@@ -513,6 +513,21 @@ pub fn flatten_form_xobjects(
     Ok(flattened)
 }
 
+/// Cỡ chữ HIỂN THỊ của text object (đã tính matrix của chính nó, chưa nhân form
+/// tổ tiên). `PdfPageTextObject::scaled_font_size()` của pdfium-render nhân với
+/// `matrix.d` — chữ xoay 90°/270° (d = 0) ra cỡ 0 (panel hiện 0, đổi cỡ bị bỏ
+/// qua), xoay 45° ra 0.71× cỡ thật. Chiều cao thật = diện tích hình bình hành
+/// (|ad − bc|) chia độ dài vectơ ngang (a,b): đúng với xoay, scale đều, Tz
+/// (a ≠ d) và nghiêng; dương theo quy ước (callers vốn đã .abs()).
+fn text_scaled_size(t: &PdfPageTextObject<'_>) -> f32 {
+    let u = t.unscaled_font_size().value;
+    let Ok(m) = t.matrix() else { return u };
+    let (a, b, c, d) = (m.a(), m.b(), m.c(), m.d());
+    let hx = (a * a + b * b).sqrt();
+    let k = if hx > 1e-6 { (a * d - b * c).abs() / hx } else { (c * c + d * d).sqrt() };
+    u * k
+}
+
 /// Kiểu chữ (đậm/nghiêng) của 1 text object, tổng hợp từ weight, italic-angle
 /// và tên font. Family lấy từ `name()` (BaseFont khai báo trong PDF) — với
 /// font KHÔNG nhúng, `family()` trả tên font stub nội bộ của PDFium ("Chrom
@@ -714,7 +729,7 @@ pub fn list_objects(
             // Cỡ hiển thị = cỡ đã scale của run × scale dọc của form chứa nó.
             // .abs(): pdfium-render lấy scale = matrix.d CÓ DẤU — file Canva
             // dùng hệ toạ độ lật (d<0) làm cỡ chữ ÂM, vỡ mọi công thức phía sau.
-            info.font_size = Some((t.scaled_font_size().value * mat_vscale(entry.acc)).abs());
+            info.font_size = Some((text_scaled_size(t) * mat_vscale(entry.acc)).abs());
             info.color = t
                 .fill_color()
                 .ok()
@@ -1110,7 +1125,7 @@ pub fn apply_edits(
                         // .abs(): matrix lật (Canva) cho cỡ ÂM — chuẩn hoá dương.
                         let (tf, scaled) = (
                             t.unscaled_font_size().value.abs(),
-                            (t.scaled_font_size().value * vs).abs(),
+                            (text_scaled_size(t) * vs).abs(),
                         );
                         let m = obj.matrix().map_err(err)?;
                         let (_, fy) = mat_apply(entry.acc, m.e(), m.f());
@@ -1269,7 +1284,7 @@ pub fn apply_edits(
                         let tok = t.font().token();
                         let unscaled = t.unscaled_font_size().value.abs();
                         let scaled =
-                            (t.scaled_font_size().value * mat_vscale(entry.acc)).abs().max(1.0);
+                            (text_scaled_size(t) * mat_vscale(entry.acc)).abs().max(1.0);
                         let color = t.fill_color().unwrap_or(PdfColor::new(0, 0, 0, 255));
                         let embedded = t.font().is_embedded().unwrap_or(false);
                         let data = t.font().data().ok();
@@ -1449,7 +1464,7 @@ pub fn apply_edits(
                                                 t.font().data().ok(),
                                                 t.font().token(),
                                                 t.unscaled_font_size().value.abs().max(1.0),
-                                                (t.scaled_font_size().value * mat_vscale(entry.acc)).abs().max(1.0),
+                                                (text_scaled_size(t) * mat_vscale(entry.acc)).abs().max(1.0),
                                                 t.fill_color().unwrap_or(PdfColor::new(0, 0, 0, 255)),
                                                 entry.path.len() > 1,
                                             )
@@ -1728,7 +1743,7 @@ pub fn apply_edits(
                     editobj::flip_object(&mut obj, *horizontal, *center)?
                 }
                 EditOp::CropImage { keep, .. } => editobj::crop_image(&mut obj, keep, &document)?,
-                EditOp::SetOpacity { opacity, .. } => editobj::set_opacity(&mut obj, *opacity)?,
+                EditOp::SetOpacity { opacity, .. } => editobj::set_opacity(&mut obj, *opacity, &document)?,
                 EditOp::SetPathStyle { style, .. } => editobj::set_path_style(&mut obj, style)?,
                 _ => {}
             }
@@ -1777,7 +1792,7 @@ pub fn apply_edits(
             // Cỡ hiển thị so theo KHÔNG GIAN TRANG (nhân scale form) — target
             // từ UI cũng theo trang; hệ số k không đổi khi áp trong form.
             let (old_text, scaled) = match obj.as_text_object() {
-                Some(t) => (t.text(), (t.scaled_font_size().value * mat_vscale(entry.acc)).abs()),
+                Some(t) => (t.text(), (text_scaled_size(t) * mat_vscale(entry.acc)).abs()),
                 None => continue,
             };
             if *text != old_text {
@@ -1839,7 +1854,7 @@ pub fn apply_edits(
             let (unscaled, scaled, color) = if let Some(t) = obj.as_text_object() {
                 (
                     t.unscaled_font_size().value.abs(),
-                    (t.scaled_font_size().value * vs).abs(),
+                    (text_scaled_size(t) * vs).abs(),
                     t.fill_color().unwrap_or(PdfColor::new(0, 0, 0, 255)),
                 )
             } else {
@@ -1980,6 +1995,20 @@ pub fn apply_edits(
                         .map_err(err)?;
                     obj.set_fill_color(PdfColor::new(color[0], color[1], color[2], color[3]))
                         .map_err(err)?;
+                    // Trang có /Rotate: object tạo ở không gian user, còn người dùng
+                    // nhìn trang đã xoay → chữ mới mặc định nằm DỌC/ngược (đã đo:
+                    // bbox 14×137 thay vì ngang). Xoay ngược /Rotate quanh điểm neo
+                    // (x,y) — baseline-trái đúng chỗ đã bấm — để chữ đọc thẳng.
+                    // Chỉ đụng object VỪA TẠO nên an toàn với trang Type3.
+                    let page_rot = match page.rotation() {
+                        Ok(PdfPageRenderRotation::Degrees90) => 90.0,
+                        Ok(PdfPageRenderRotation::Degrees180) => 180.0,
+                        Ok(PdfPageRenderRotation::Degrees270) => 270.0,
+                        _ => 0.0,
+                    };
+                    if page_rot != 0.0 {
+                        editobj::rotate_object(&mut obj, page_rot, Some((*x, *y)))?;
+                    }
                 }
                 EditOp::AddShape(spec) => {
                     let path = editobj::build_shape(&document, spec)?;
