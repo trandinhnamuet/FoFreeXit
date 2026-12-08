@@ -207,18 +207,22 @@
   }
 
   // Luồng áp dụng chung: chọn nơi lưu → gọi lệnh → mở kết quả.
-  async function applyAndOpen(box, run, doneMsg) {
+  async function applyAndOpen(box, run, doneMsg, source) {
+    const current = () => state.path === source.path && documentLoadSeq === source.seq;
+    if (!current()) { closeModal(); return; }
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || !current()) return;
     const ok = box.querySelector("#pmOk");
     ok.disabled = true;
     status(t("common.loading"));
     try {
       await run(out);
+      if (!current()) return;
       closeModal();
       await loadDocument(out);
       status(doneMsg(out));
     } catch (e) {
+      if (!current()) return;
       ok.disabled = false;
       box.querySelector("#pmErr").textContent = t("pagex.err", { e });
       status("");
@@ -242,6 +246,7 @@
   async function openStampDialog(kind, update) {
     const base = await baseInput();
     if (!base) return;
+    const source = { path: state.path, seq: documentLoadSeq };
     const isWm = kind === "watermark";
     const p = loadPrefs(kind, STAMP_DEF[kind]);
     let color = p.color.slice();
@@ -396,7 +401,7 @@
       if (c.error) { q("#pmErr").textContent = c.error; return; }
       savePrefs(kind, c.prefs);
       applyAndOpen(box, (out) => invoke("pagex_stamp_add", { input: base.path, kind, spec: c.spec, output: out, password: null }),
-        (out) => t(isWm ? "pagex.wm.done" : "pagex.bg.done", { name: shortName(out) }));
+        (out) => t(isWm ? "pagex.wm.done" : "pagex.bg.done", { name: shortName(out) }), source);
     });
   }
 
@@ -454,6 +459,7 @@
   async function openHfDialog(update) {
     const base = await baseInput();
     if (!base) return;
+    const source = { path: state.path, seq: documentLoadSeq };
     const p = loadPrefs("hf", HF_DEF);
     let color = p.color.slice();
     const box = openModal(t(update ? "pagex.hf.updateTitle" : "pagex.hf.title"), `
@@ -531,7 +537,7 @@
       if (c.error) { q("#pmErr").textContent = c.error; return; }
       savePrefs("hf", c.prefs);
       applyAndOpen(box, (out) => invoke("pagex_hf_add", { input: base.path, spec: c.spec, output: out, password: null }),
-        (out) => t("pagex.hf.done", { name: shortName(out) }));
+        (out) => t("pagex.hf.done", { name: shortName(out) }), source);
     });
   }
 

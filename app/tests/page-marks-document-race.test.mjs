@@ -40,3 +40,21 @@ test("old page mark scan cannot start removal on a newly opened PDF", async () =
   assert.equal(calls.length, 1);
   assert.equal(calls[0][1].input, "old.pdf");
 });
+
+test("stamp dialog cannot apply its old PDF after the save picker", async () => {
+  const state = { path: "old.pdf" };
+  let finishPicker;
+  let applies = 0;
+  const context = {
+    state,
+    invoke: () => new Promise((resolve) => { finishPicker = resolve; }),
+    closeModal() {},
+  };
+  const code = block("  async function applyAndOpen(box, run, doneMsg, source) {", "\n  //");
+  runInNewContext("let documentLoadSeq = 0;\n" + code, context);
+  const applying = context.applyAndOpen({}, () => { applies++; }, () => "done", { path: "old.pdf", seq: 0 });
+  state.path = "new.pdf";
+  finishPicker("output.pdf");
+  await applying;
+  assert.equal(applies, 0);
+});
