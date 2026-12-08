@@ -4099,7 +4099,10 @@ function onEditStageClick(e) {
     $("edAddImage").classList.remove("armed");
     if (path) {
       // Khung mặc định 150×112pt (4:3) — người dùng kéo handle để chỉnh lại.
-      stageEditOp({ op: "addImage", x: pdfX, y: pdfY - 112, widthPt: 150, heightPt: 112, imagePath: path });
+      // addImageDisplay: (x,y) là điểm toạ độ-trang của GÓC TRÊN-TRÁI khi hiển thị (đúng thứ
+      // viewToPdf trả về) — engine tự xoay theo /Rotate. "addImage" cũ trừ 112 trong không
+      // gian trang nên sai chỗ/chiều trên trang xoay.
+      stageEditOp({ op: "addImageDisplay", x: pdfX, y: pdfY, widthPt: 150, heightPt: 112, imagePath: path });
     }
   }
   $("editOverlay").classList.remove("armed");

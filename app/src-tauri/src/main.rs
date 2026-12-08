@@ -890,7 +890,7 @@ fn edit_font_data(path: String, page: u16, index: u16, password: Option<String>)
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EditOpDto {
-    /// "transform" | "setText" | "delete" | "replaceImage" | "addText" | "addImage"
+    /// "transform" | "setText" | "delete" | "replaceImage" | "addText" | "addImage" | "addImageDisplay"
     op: String,
     #[serde(default)]
     index: u16,
@@ -994,6 +994,13 @@ fn edit_op_from_dto(d: EditOpDto) -> Result<ff_engine::EditOp, String> {
             }),
         },
         "addImage" => ff_engine::EditOp::AddImage {
+            x: d.x,
+            y: d.y,
+            width_pt: d.width_pt,
+            height_pt: d.height_pt,
+            image_path: d.image_path,
+        },
+        "addImageDisplay" => ff_engine::EditOp::AddImageDisplay {
             x: d.x,
             y: d.y,
             width_pt: d.width_pt,

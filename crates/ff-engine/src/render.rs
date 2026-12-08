@@ -92,7 +92,52 @@ pub(crate) fn loadable_page_count(document: &PdfDocument) -> u16 {
     lo + 1
 }
 
+/// Tổng số pixel tối đa của MỘT ảnh render (200 triệu ≈ 800 MB RGBA).
+///
+/// Giao diện đã tự kẹp ở 48 triệu (`MAX_RENDER_PIXELS` trong main.js); đây là
+/// lớp bảo vệ cho mọi đường vào KHÁC của engine (xuất ảnh theo DPI, so sánh,
+/// OCR, lệnh Tauri…): trước đây `target_width` 30000 trên trang A4 cấp bitmap
+/// ~4.6 GB rồi chết vì hết bộ nhớ thay vì báo lỗi. Ngưỡng ở đây rộng hơn nhiều
+/// (A2 ở 600 DPI ≈ 139 triệu vẫn xuất được): chỉ chặn ca vô lý kiểu 30000 px.
+pub const MAX_RENDER_PIXELS: u64 = 200_000_000;
+
+/// Kích thước ảnh (px) mà `render_page` sẽ tạo ra cho trang khổ `page_w_pt` ×
+/// `page_h_pt` với bề rộng mục tiêu `target_width` — cùng luật với cấu hình
+/// render: giữ tỉ lệ trang, chiều cao tối đa = 4 × bề rộng mục tiêu.
+pub(crate) fn render_size_px(page_w_pt: f32, page_h_pt: f32, target_width: u32) -> (u64, u64) {
+    let tw = target_width as f64;
+    if !(page_w_pt > 0.0 && page_h_pt > 0.0) {
+        return (target_width as u64, target_width as u64);
+    }
+    let aspect = page_h_pt as f64 / page_w_pt as f64;
+    let h = tw * aspect;
+    let max_h = tw * 4.0;
+    if h > max_h {
+        // PDFium thu cả hai cạnh cho vừa chiều cao tối đa.
+        ((max_h / aspect).ceil() as u64, max_h.ceil() as u64)
+    } else {
+        (target_width as u64, h.ceil() as u64)
+    }
+}
+
+/// Từ chối ảnh render vượt [`MAX_RENDER_PIXELS`] bằng thông báo rõ ràng.
+pub(crate) fn check_render_pixels(w: u64, h: u64) -> Result<(), EngineError> {
+    let px = w.saturating_mul(h);
+    if px > MAX_RENDER_PIXELS {
+        return Err(EngineError::Pdfium(format!(
+            "ảnh render quá lớn: {w} × {h} px (~{} triệu pixel), tối đa {} triệu — \
+             hãy giảm độ phân giải (DPI) hoặc mức phóng đại",
+            px / 1_000_000,
+            MAX_RENDER_PIXELS / 1_000_000
+        )));
+    }
+    Ok(())
+}
+
 /// Render một trang (0-based) ra ảnh với chiều rộng mục tiêu `target_width` px.
+///
+/// Ảnh kết quả không vượt [`MAX_RENDER_PIXELS`] pixel — quá thì trả lỗi (không
+/// cấp bộ nhớ).
 pub fn render_page(
     pdfium: &Pdfium,
     input: &Path,
@@ -120,6 +165,9 @@ pub fn render_page(
             }
         }
     }
+
+    let (w_px, h_px) = render_size_px(page.width().value, page.height().value, target_width);
+    check_render_pixels(w_px, h_px)?;
 
     let config = PdfRenderConfig::new()
         .set_target_width(target_width as i32)

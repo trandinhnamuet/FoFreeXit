@@ -1003,10 +1003,9 @@ fn delete_one_of_two_draws_of_shared_image_keeps_the_other() {
 // ---------------- Tìm kiếm (text.rs — chỉ đo, không sửa) ----------------
 
 /// Cụm vắt qua 2 dòng không khớp: `hay` trong `text::search` giữ nguyên ký tự
-/// CR/LF sinh bởi PDFium nên "foo bar" không khớp "foo(CRLF)bar". Lỗi ở text.rs
-/// (không thuộc phạm vi sửa của vòng này) → #[ignore] để suite xanh.
+/// CR/LF sinh bởi PDFium nên "foo bar" không khớp "foo(CRLF)bar". Đã sửa ở
+/// text.rs::search (gộp khoảng trắng/ngắt dòng khi chuẩn hoá haystack).
 #[test]
-#[ignore = "bug ở text.rs::search: cụm vắt qua dòng không khớp (chưa sửa)"]
 fn search_nbsp_and_linebreak_phrases() {
     let pdf = pdfium();
     let input = tmp("srch_in.pdf");

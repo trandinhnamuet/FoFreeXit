@@ -35,3 +35,4 @@ Cargo.lock.bak
 
 # Bo font Noto dong goi (tai bang scripts/fetch-fonts.ps1)
 /fonts/
+/crates/ff-engine/target-*

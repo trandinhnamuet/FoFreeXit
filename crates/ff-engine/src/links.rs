@@ -134,20 +134,29 @@ impl Geom {
         let (bx, by) = self.to_user(r.right, r.top);
         [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)]
     }
-    /// Top đích (user y, có thể kèm left) → toạ độ top hiển thị (chỉ nghĩa khi
-    /// trục dọc hiển thị ứng với y của user space: xoay 0/180).
-    fn top_to_display(&self, top: f32) -> Option<f32> {
+    /// Đích /XYZ (left, top — điểm USER-space đặt ở góc trên-trái cửa sổ) → toạ độ
+    /// "top" HIỂN THỊ (y lên từ đáy trang đã xoay). Xoay 90/270: trục dọc hiển thị là
+    /// trục X của user space nên "top" hiển thị lấy từ `left` (từng bị bỏ → mất
+    /// dest_top trên trang /Rotate 90/270, bấm link không giữ được vị trí cuộn).
+    fn top_to_display(&self, left: Option<f32>, top: Option<f32>) -> Option<f32> {
         match self.rot {
-            0 => Some(top - self.y0),
-            180 => Some(self.y1 - top),
+            0 => top.map(|t| t - self.y0),
+            180 => top.map(|t| self.y1 - t),
+            90 => left.map(|l| self.x1 - l),
+            270 => left.map(|l| l - self.x0),
             _ => None,
         }
     }
-    fn top_to_user(&self, top: f32) -> Option<f32> {
+    /// Ngược lại: top hiển thị → (left, top) user cho /XYZ. Xoay 0/180 chỉ cần `top`
+    /// (left để null = giữ cuộn ngang); xoay 90/270 ghi ĐỦ điểm góc trên-trái hiển thị
+    /// (cạnh trái trang đã xoay) để mọi trình xem hiểu như nhau.
+    fn top_to_user(&self, top_d: f32) -> (Option<f32>, Option<f32>) {
         match self.rot {
-            0 => Some(top + self.y0),
-            180 => Some(self.y1 - top),
-            _ => None,
+            0 => (None, Some(top_d + self.y0)),
+            180 => (None, Some(self.y1 - top_d)),
+            90 => (Some(self.x1 - top_d), Some(self.y0)),
+            270 => (Some(self.x0 + top_d), Some(self.y1)),
+            _ => (None, None),
         }
     }
 }
@@ -195,8 +204,8 @@ fn list_links_doc(doc: &Document) -> Vec<LinkInfo> {
                 (None, None, None)
             };
             let dest_page = dest.as_ref().and_then(|d| d.page);
-            let dest_top = match (dest_page.and_then(|p| by_index.get(&p)), dest.as_ref().and_then(|d| d.top)) {
-                (Some(tp), Some(top)) => geom(doc, *tp).top_to_display(top),
+            let dest_top = match (dest_page.and_then(|p| by_index.get(&p)), dest.as_ref()) {
+                (Some(tp), Some(d)) => geom(doc, *tp).top_to_display(d.left, d.top),
                 _ => None,
             };
             let other = if dest.is_some() && dest_page.is_none() && uri.is_none() && other.is_none() {
@@ -310,14 +319,17 @@ fn apply_link_edits(doc: &mut Document, remove: &[String], add: &[NewLink]) -> R
             let mut a = Dictionary::new();
             a.set("Type", Object::Name(b"Action".to_vec()));
             a.set("S", Object::Name(b"URI".to_vec()));
-            a.set("URI", Object::String(uri.as_bytes().to_vec(), StringFormat::Literal));
+            a.set("URI", Object::String(ascii_uri(uri).into_bytes(), StringFormat::Literal));
             d.set("A", Object::Dictionary(a));
         } else if let Some(p) = nl.dest_page {
             let tp = *pages
                 .get(p as usize)
                 .ok_or_else(|| EngineError::Pdfium(format!("trang đích {} không tồn tại", p + 1)))?;
-            let top = nl.dest_top.and_then(|t| geom(doc, tp).top_to_user(t));
-            d.set("Dest", make_dest(tp, false, None, top, None));
+            let (left, top) = match nl.dest_top {
+                Some(t) => geom(doc, tp).top_to_user(t),
+                None => (None, None),
+            };
+            d.set("Dest", make_dest(tp, false, left, top, None));
         } else {
             return Err(EngineError::Pdfium("liên kết phải có trang đích hoặc URL".into()));
         }
@@ -327,6 +339,30 @@ fn apply_link_edits(doc: &mut Document, remove: &[String], add: &[NewLink]) -> R
         set_annots(doc, pid, annots)?;
     }
     Ok(())
+}
+
+/// Chuỗi /URI trong PDF phải là ASCII 7-bit (ISO 32000 §12.6.4.7): byte UTF-8 của ký
+/// tự không ASCII (`đường`, `Việt`…) được percent-encode (`%C4%91`…) — ghi thô thì
+/// trình đọc diễn giải theo PDFDocEncoding/Latin-1 và mở sai địa chỉ. Giữ nguyên
+/// các escape `%XX` đã có; dấu cách và ký tự điều khiển cũng mã hoá (`%20`); `%` lẻ
+/// (không theo sau bởi 2 chữ số hex) thành `%25`. Tên miền IDN KHÔNG đổi sang punycode
+/// (chỉ percent-encode như phần còn lại).
+fn ascii_uri(uri: &str) -> String {
+    let b = uri.as_bytes();
+    let mut out = String::with_capacity(b.len() + 8);
+    for (i, &c) in b.iter().enumerate() {
+        let keep = match c {
+            b'%' => b.get(i + 1).zip(b.get(i + 2)).map_or(false, |(h, l)| h.is_ascii_hexdigit() && l.is_ascii_hexdigit()),
+            0x21..=0x7e => true,
+            _ => false,
+        };
+        if keep {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+    }
+    out
 }
 
 /// Ghi lại /Annots của trang (giữ đúng chỗ nếu /Annots là mảng gián tiếp).

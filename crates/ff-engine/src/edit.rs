@@ -150,6 +150,14 @@ pub enum EditOp {
     },
     /// Thêm ảnh mới từ file, khung width_pt × height_pt tại (x,y).
     AddImage { x: f32, y: f32, width_pt: f32, height_pt: f32, image_path: String },
+    /// Thêm ảnh mới từ file ở CHẾ ĐỘ SỬA (người dùng bấm lên trang đang hiển thị):
+    /// `(x,y)` = điểm USER-SPACE của góc TRÊN-TRÁI HIỂN THỊ của ảnh (đúng thứ
+    /// `viewToPdf` trả cho điểm bấm), `width_pt × height_pt` = kích thước NHÌN THẤY
+    /// trên màn hình. Khác `AddImage` (khung ở user space chưa xoay, điểm ảnh vẽ
+    /// nguyên — Điền & Ký tự xoay sẵn ảnh rồi dùng op đó): trang có /Rotate 90/180/270
+    /// thì ảnh được xoay ngược /Rotate quanh góc dưới-trái hiển thị, nên hiện thẳng đứng
+    /// đúng chỗ bấm; trang CropBox lệch gốc không ảnh hưởng (đã ở user space).
+    AddImageDisplay { x: f32, y: f32, width_pt: f32, height_pt: f32, image_path: String },
     /// Sửa CẢ ĐOẠN nhiều dòng với reflow "như Word" (iteration 3): mọi run
     /// trong `indices` bị thay bằng `text` mới, tự bẻ dòng theo bề rộng khối
     /// (đo bằng hmtx của font), giữ baseline spacing + font/cỡ/màu của run
@@ -295,15 +303,23 @@ const FORM_WALK_MAX_ENTRIES: usize = 4000;
 /// Thứ tự này là HỢP ĐỒNG giữa `list_objects` và `apply_edits` — index trong
 /// EditOp tra vào đúng danh sách này.
 fn collect_flat(page: &PdfPage<'_>) -> Vec<FlatEntry> {
+    collect_flat_ex(page).0
+}
+
+/// Như [`collect_flat`], kèm cờ `true` nếu danh sách bị CẮT ở trần
+/// `FORM_WALK_MAX_ENTRIES` (còn object chưa liệt kê).
+fn collect_flat_ex(page: &PdfPage<'_>) -> (Vec<FlatEntry>, bool) {
     fn walk_form(
         form: &PdfPageXObjectFormObject<'_>,
         base: &[u16],
         acc: Mat6,
         depth: usize,
         out: &mut Vec<FlatEntry>,
+        truncated: &mut bool,
     ) {
         for j in 0..form.len() {
             if out.len() >= FORM_WALK_MAX_ENTRIES {
+                *truncated = true; // vòng lặp còn phần tử kế tiếp mà đã hết chỗ
                 return;
             }
             let Ok(child) = form.get(j) else { continue };
@@ -317,16 +333,18 @@ fn collect_flat(page: &PdfPage<'_>) -> Vec<FlatEntry> {
             if depth < FORM_WALK_MAX_DEPTH {
                 if let PdfPageObject::XObjectForm(f2) = &child {
                     let m = child.matrix().map(|m| mat_of(&m)).unwrap_or(MAT_ID);
-                    walk_form(f2, &path, mat_mul(m, acc), depth + 1, out);
+                    walk_form(f2, &path, mat_mul(m, acc), depth + 1, out, truncated);
                 }
             }
         }
     }
 
     let mut out = Vec::new();
+    let mut truncated = false;
     let n = page.objects().len();
     for i in 0..n {
         if out.len() >= FORM_WALK_MAX_ENTRIES {
+            truncated = true;
             break;
         }
         let Ok(obj) = page.objects().get(i) else { continue };
@@ -338,10 +356,30 @@ fn collect_flat(page: &PdfPage<'_>) -> Vec<FlatEntry> {
         });
         if let PdfPageObject::XObjectForm(f) = &obj {
             let m = obj.matrix().map(|m| mat_of(&m)).unwrap_or(MAT_ID);
-            walk_form(f, &path, m, 1, &mut out);
+            walk_form(f, &path, m, 1, &mut out, &mut truncated);
         }
     }
-    out
+    (out, truncated)
+}
+
+/// Trang `page_index` có nhiều object hơn mức `list_objects` liệt kê được
+/// (trần 4000 mục, gồm cả con trong Form XObject) không? `true` → object vượt trần
+/// KHÔNG hiện/không chọn được ở chế độ Sửa nội dung (nhưng vẫn nguyên vẹn khi lưu);
+/// UI nên báo "trang quá nhiều object, chỉ hiện 4000 đầu tiên".
+pub fn objects_truncated(
+    pdfium: &Pdfium,
+    input: &Path,
+    page_index: u16,
+    password: Option<&str>,
+) -> Result<bool, EngineError> {
+    let document = pdfium
+        .load_pdf_from_file(input, password)
+        .map_err(|e| EngineError::Pdfium(e.to_string()))?;
+    let page = document
+        .pages()
+        .get(page_index)
+        .map_err(|e| EngineError::Pdfium(format!("không lấy được trang {page_index}: {e}")))?;
+    Ok(collect_flat_ex(&page).1)
 }
 
 /// Lấy object theo path (đi sâu vào form theo từng nấc).
@@ -937,6 +975,17 @@ impl Drop for TempFile {
     }
 }
 
+/// Góc /Rotate của trang (0/90/180/270) — dùng xoay ngược object mới tạo (AddText,
+/// AddImageDisplay) cho khớp hướng người dùng nhìn.
+fn page_rotation_degrees(page: &PdfPage<'_>) -> f32 {
+    match page.rotation() {
+        Ok(PdfPageRenderRotation::Degrees90) => 90.0,
+        Ok(PdfPageRenderRotation::Degrees180) => 180.0,
+        Ok(PdfPageRenderRotation::Degrees270) => 270.0,
+        _ => 0.0,
+    }
+}
+
 /// Áp danh sách `ops` lên trang `page_index` của `input`, ghi ra `output`.
 /// Không sửa `input`.
 ///
@@ -961,7 +1010,13 @@ pub fn apply_edits(
     // rõ ràng còn hơn ghi đè bằng file đã mất chữ. Op CHỈ THÊM object mới ghi
     // ra content stream riêng nên vẫn an toàn.
     let touches_existing = ops.iter().any(|o| {
-        !matches!(o, EditOp::AddText { .. } | EditOp::AddImage { .. } | EditOp::AddShape(_))
+        !matches!(
+            o,
+            EditOp::AddText { .. }
+                | EditOp::AddImage { .. }
+                | EditOp::AddImageDisplay { .. }
+                | EditOp::AddShape(_)
+        )
     });
     if touches_existing && crate::tounicode::page_or_form_uses_type3_font(input, page_index) {
         return Err(EngineError::Pdfium(
@@ -2000,12 +2055,7 @@ pub fn apply_edits(
                     // bbox 14×137 thay vì ngang). Xoay ngược /Rotate quanh điểm neo
                     // (x,y) — baseline-trái đúng chỗ đã bấm — để chữ đọc thẳng.
                     // Chỉ đụng object VỪA TẠO nên an toàn với trang Type3.
-                    let page_rot = match page.rotation() {
-                        Ok(PdfPageRenderRotation::Degrees90) => 90.0,
-                        Ok(PdfPageRenderRotation::Degrees180) => 180.0,
-                        Ok(PdfPageRenderRotation::Degrees270) => 270.0,
-                        _ => 0.0,
-                    };
+                    let page_rot = page_rotation_degrees(&page);
                     if page_rot != 0.0 {
                         editobj::rotate_object(&mut obj, page_rot, Some((*x, *y)))?;
                     }
@@ -2026,6 +2076,39 @@ pub fn apply_edits(
                             Some(PdfPoints::new(height_pt.max(1.0))),
                         )
                         .map_err(err)?;
+                }
+                EditOp::AddImageDisplay { x, y, width_pt, height_pt, image_path } => {
+                    let img = image::open(image_path)
+                        .map_err(|e| EngineError::Pdfium(format!("đọc ảnh {image_path}: {e}")))?;
+                    let (w, h) = (width_pt.max(1.0), height_pt.max(1.0));
+                    let page_rot = page_rotation_degrees(&page);
+                    // (x,y) là góc TRÊN-TRÁI hiển thị; PDFium đặt ảnh theo góc dưới-trái
+                    // user-space. Quy "xuống h điểm trên màn hình" về user space theo
+                    // /Rotate (cùng công thức Disp của fillsign.rs): 0→(0,-h), 90→(+h,0),
+                    // 180→(0,+h), 270→(-h,0). Đó chính là góc dưới-trái hiển thị.
+                    let (ax, ay) = match page_rot as i32 {
+                        90 => (*x + h, *y),
+                        180 => (*x, *y + h),
+                        270 => (*x - h, *y),
+                        _ => (*x, *y - h),
+                    };
+                    // Trang có /Rotate: object tạo ở user space chưa xoay nên trên màn hình
+                    // ảnh nằm nghiêng 90/180/270 (cùng lớp lỗi AddText đã sửa). Xoay ngược
+                    // /Rotate quanh điểm neo (ax,ay) để ảnh đứng thẳng, góc dưới-trái
+                    // hiển thị đúng chỗ đã tính. Chỉ đụng object VỪA TẠO.
+                    let mut obj = page
+                        .objects_mut()
+                        .create_image_object(
+                            PdfPoints::new(ax),
+                            PdfPoints::new(ay),
+                            &img,
+                            Some(PdfPoints::new(w)),
+                            Some(PdfPoints::new(h)),
+                        )
+                        .map_err(err)?;
+                    if page_rot != 0.0 {
+                        editobj::rotate_object(&mut obj, page_rot, Some((ax, ay)))?;
+                    }
                 }
                 EditOp::ReflowText { text, .. } => {
                     let Some(plan) = reflow_plans.get(&opi) else { continue };
