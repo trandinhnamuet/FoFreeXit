@@ -1295,32 +1295,23 @@ struct FieldValueDto {
     value: String,
 }
 
-/// Chuẩn hoá input qua qpdf (lopdf cần trailer chuẩn) rồi trả path dùng được.
-fn normalized_for_lopdf(input: &str) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), String> {
-    let p = std::path::PathBuf::from(input);
-    if lopdf::Document::load(&p).is_ok() {
-        return Ok((p, None));
-    }
-    let norm = std::env::temp_dir().join(format!("ff_form_in_{}.pdf", std::process::id()));
-    ff_engine::repair(&p, &norm).map_err(|e| e.to_string())?;
-    Ok((norm.clone(), Some(norm)))
-}
-
 /// Điền form theo danh sách (tên, giá trị), ghi ra `output`.
+///
+/// Trước đây mỗi lệnh form chạy `normalized_for_lopdf`: phân tích TOÀN BỘ tệp
+/// bằng lopdf chỉ để biết "lopdf có đọc nổi không", rồi vứt kết quả đi và để
+/// engine phân tích lại từ đầu — tệp 126 trang mất thêm ~6 s mỗi lần lưu, và
+/// tệp tạm của nó dùng tên cố định theo PID nên 2 lệnh chạy cùng lúc giẫm lên
+/// nhau. Engine (`pdfobj::load`) đã TỰ chuẩn hoá qua qpdf khi lopdf từ chối
+/// (test `readers_recover_from_broken_startxref`), nên bước đó là thừa.
 #[tauri::command(async)]
 fn form_fill(input: String, values: Vec<FieldValueDto>, output: String) -> Result<usize, String> {
     check_output_path(&output)?;
-    let (src, tmp) = normalized_for_lopdf(&input)?;
     let vals: Vec<ff_engine::FieldValue> = values
         .into_iter()
         .map(|v| ff_engine::FieldValue { name: v.name, value: v.value })
         .collect();
-    let r = ff_engine::fill_form_fields(&src, &vals, std::path::Path::new(&output))
-        .map_err(|e| e.to_string());
-    if let Some(t) = tmp {
-        let _ = std::fs::remove_file(t);
-    }
-    r
+    ff_engine::fill_form_fields(std::path::Path::new(&input), &vals, std::path::Path::new(&output))
+        .map_err(|e| e.to_string())
 }
 
 /// Flatten form (in giá trị vào trang, bỏ tương tác).
@@ -1354,7 +1345,6 @@ struct NewFieldDto {
 #[tauri::command(async)]
 fn form_create(input: String, fields: Vec<NewFieldDto>, output: String) -> Result<(), String> {
     check_output_path(&output)?;
-    let (src, tmp) = normalized_for_lopdf(&input)?;
     let mapped: Vec<ff_engine::NewField> = fields
         .into_iter()
         .map(|f| ff_engine::NewField {
@@ -1370,12 +1360,8 @@ fn form_create(input: String, fields: Vec<NewFieldDto>, output: String) -> Resul
             options: f.options,
         })
         .collect();
-    let r = ff_engine::create_form_fields(&src, &mapped, std::path::Path::new(&output))
-        .map_err(|e| e.to_string());
-    if let Some(t) = tmp {
-        let _ = std::fs::remove_file(t);
-    }
-    r
+    ff_engine::create_form_fields(std::path::Path::new(&input), &mapped, std::path::Path::new(&output))
+        .map_err(|e| e.to_string())
 }
 
 /// Xuất dữ liệu form ra FDF hoặc CSV theo phần mở rộng của `output`.
@@ -1394,13 +1380,8 @@ fn form_export(input: String, output: String) -> Result<(), String> {
 #[tauri::command(async)]
 fn form_import_fdf(input: String, fdf: String, output: String) -> Result<usize, String> {
     check_output_path(&output)?;
-    let (src, tmp) = normalized_for_lopdf(&input)?;
-    let r = ff_engine::import_fdf(&src, std::path::Path::new(&fdf), std::path::Path::new(&output))
-        .map_err(|e| e.to_string());
-    if let Some(t) = tmp {
-        let _ = std::fs::remove_file(t);
-    }
-    r
+    ff_engine::import_fdf(std::path::Path::new(&input), std::path::Path::new(&fdf), std::path::Path::new(&output))
+        .map_err(|e| e.to_string())
 }
 
 // ---------- Phase 7: OCR & Chuyển đổi ----------

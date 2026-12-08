@@ -19,7 +19,13 @@ pub struct Rect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
     pub page_index: u16,
-    /// Vị trí ký tự bắt đầu trong text của trang.
+    /// Vị trí ký tự bắt đầu: chỉ số trong danh sách ký tự THÔ của PDFium —
+    /// CHÍNH LÀ chỉ số phần tử trong `page_char_boxes` của cùng trang (UI ghép
+    /// hai thứ này để lấy khung từng dòng của kết quả).
+    ///
+    /// KHÔNG phải chỉ số `char` trong chuỗi `extract_text` trả về: chuỗi đó
+    /// gộp các dấu ngắt do PDFium sinh ra và ghép cặp surrogate (xem
+    /// `all_page_text`).
     pub char_start: usize,
     /// Số ký tự khớp.
     pub char_len: usize,
@@ -38,8 +44,14 @@ pub struct CharBox {
     pub top: f32,
 }
 
-/// Lấy hộp bao từng ký tự của một trang, theo thứ tự đọc (giống `extract_text`).
+/// Lấy hộp bao từng ký tự của một trang, theo thứ tự đọc của PDFium.
 /// Dùng để dựng "text layer" cho phép chọn & copy text trên ảnh render.
+///
+/// Một phần tử cho ĐÚNG MỘT ký tự trong danh sách thô của PDFium, nên chỉ số
+/// ở đây trùng với `SearchHit.char_start`/`char_len` (UI ghép hai thứ này).
+/// Nó KHÔNG trùng với chỉ số `char` của chuỗi `extract_text` trả về: chuỗi đó
+/// gộp dấu ngắt dòng PDFium sinh ra và ghép cặp surrogate — ghép hai thứ đó
+/// với nhau là lệch.
 pub fn page_char_boxes(
     pdfium: &Pdfium,
     input: &Path,
@@ -113,21 +125,144 @@ pub fn extract_text(
     Ok(all_page_text(&text))
 }
 
-/// Toàn bộ text của trang, KHÔNG phụ thuộc hộp trang.
+/// Hộp ký tự rút gọn — chỉ để quyết định ngắt dòng / dấu cách.
+#[derive(Clone, Copy)]
+struct Geo {
+    left: f32,
+    right: f32,
+    bottom: f32,
+    top: f32,
+}
+
+/// Toàn bộ text của trang, ghép từ DANH SÁCH KÝ TỰ THÔ của PDFium
+/// (`FPDFText_CountChars`/`GetUnicode`) — cùng một danh sách mà
+/// `page_char_boxes` và `SearchHit.char_start` đánh chỉ số.
 ///
-/// `PdfPageText::all()` của pdfium-render 0.8.37 chỉ lấy text trong hộp
-/// `(0, 0, width, height)` (`page_size()`), trong khi toạ độ ký tự của PDFium
-/// ở không gian người dùng CHƯA xoay: trang xoay 90/270 (width/height bị đổi
-/// chỗ) hoặc có CropBox gốc khác (0,0) sẽ mất một phần/toàn bộ text. Dùng cùng
-/// hàm PDFium (`FPDFText_GetBoundedText`) với một hộp rất lớn để giữ nguyên cách
-/// chèn xuống dòng/dấu cách như `all()` trên trang thường.
+/// Vì sao KHÔNG dùng `PdfPageText::all()` / `inside_rect()`:
+/// - `all()` của pdfium-render 0.8.37 chỉ lấy text trong hộp
+///   `(0, 0, width, height)` (`page_size()`), trong khi toạ độ ký tự của PDFium
+///   ở không gian người dùng CHƯA xoay: trang xoay 90/270 (width/height bị đổi
+///   chỗ) hoặc có CropBox gốc khác (0,0) sẽ mất một phần/toàn bộ text.
+/// - Cả hai đều gọi `FPDFText_GetBoundedText`, mà hàm này BỎ HẲN các ký tự
+///   "sinh" (generated) CR/LF của PDFium rồi tự chèn lại ngắt dòng CHỈ KHI
+///   baseline y đổi. Đổi text object giữa dòng (chỉ số dưới, đổi cỡ/font) thì
+///   baseline gần như không đổi → KHÔNG ngắt mà cũng KHÔNG có dấu cách, hai
+///   chữ DÍNH LIỀN: `perelman.pdf` trang 7 ra `biis a one-form` thay vì
+///   `bi is a one-form`. Text dính như vậy đi thẳng vào xuất .txt/DOCX, so
+///   sánh tài liệu, OCR (đếm chữ sẵn có) và ngữ cảnh gửi cho AI.
 ///
-/// PDFium bản mới (pdfium-binaries latest) trả dấu cách giữa các từ thành
-/// NBSP (U+00A0) — đổi về dấu cách thường để copy/xuất/so khớp nhất quán.
-fn all_page_text(text: &PdfPageText) -> String {
-    const HUGE: f32 = 1.0e7;
-    text.inside_rect(PdfRect::new_from_values(-HUGE, -HUGE, HUGE, HUGE))
-        .replace('\u{a0}', " ")
+/// Cách làm ở đây: duyệt danh sách thô, giữ mọi ký tự thật, còn mỗi dấu ngắt
+/// CR/LF do PDFium sinh ra thì TỰ quyết định bằng HÌNH HỌC của ký tự thật
+/// trước và sau nó:
+/// - hộp hai bên không chồng nhau theo chiều dọc → xuống dòng thật (`\r\n`);
+/// - cùng dòng, hở ngang ≥ 0,2 chiều cao chữ → một dấu cách (ca `bi is`);
+/// - cùng dòng, sát nhau → không chèn gì (PDFium cắt text object giữa TỪ:
+///   `Futu|re`, `1|0|40` ở mẫu IRS — chèn ngắt dòng ở đây là xé chữ).
+///
+/// Chuẩn hoá ký tự (giống `inside_rect` để không đổi kết quả sẵn có):
+/// - NBSP (U+00A0) → dấu cách thường (PDFium bản mới trả dấu cách giữa từ
+///   thành NBSP);
+/// - cặp surrogate UTF-16 (ký tự ngoài BMP: `𝑘`, Hán mở rộng B) ghép lại
+///   thành 1 `char`; nửa cặp lẻ loi và U+0000 (glyph không ánh xạ được sang
+///   Unicode) bị bỏ, không để lọt ký tự NUL/U+FFFD vào file xuất ra.
+///
+/// LƯU Ý về chỉ số: chuỗi này KHÔNG khớp 1-1 với chỉ số ký tự thô (dấu ngắt bị
+/// gộp, cặp surrogate thành 1 `char`). `SearchHit.char_start` phải ghép với
+/// `page_char_boxes`, không phải với chuỗi này — xem doc của hai hàm đó.
+pub(crate) fn all_page_text(text: &PdfPageText) -> String {
+    let chars = text.chars();
+    let mut out = String::with_capacity(chars.len());
+    // (giá trị UTF-16 thô, hộp) — cần nhìn trước để ghép cặp surrogate.
+    let raw: Vec<(u32, Option<Geo>)> = chars
+        .iter()
+        .map(|ch| {
+            let geo = ch
+                .loose_bounds()
+                .or_else(|_| ch.tight_bounds())
+                .ok()
+                .map(|b| Geo {
+                    left: b.left().value,
+                    right: b.right().value,
+                    bottom: b.bottom().value,
+                    top: b.top().value,
+                })
+                .filter(|g| g.right > g.left && g.top > g.bottom);
+            (ch.unicode_value(), geo)
+        })
+        .collect();
+
+    let mut prev: Option<Geo> = None;
+    let mut pending_break = false;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let (v, geo) = raw[i];
+        i += 1;
+        if v == 0x0d || v == 0x0a {
+            pending_break = true;
+            continue;
+        }
+        // Cặp surrogate: PDFium lưu từng đơn vị mã UTF-16 thành 1 "ký tự".
+        let mut value = v;
+        if (0xd800..0xdc00).contains(&v) {
+            match raw.get(i).map(|x| x.0) {
+                Some(lo) if (0xdc00..0xe000).contains(&lo) => {
+                    value = 0x1_0000 + ((v - 0xd800) << 10) + (lo - 0xdc00);
+                    i += 1;
+                }
+                _ => continue, // nửa cặp lẻ loi: bỏ
+            }
+        } else if (0xdc00..0xe000).contains(&v) || v == 0 {
+            continue; // nửa cặp lẻ loi / glyph không có Unicode: bỏ
+        }
+        let Some(c) = char::from_u32(value) else { continue };
+        if pending_break {
+            pending_break = false;
+            out.push_str(break_filler(prev, geo, out.chars().next_back()));
+        }
+        out.push(if c == '\u{a0}' { ' ' } else { c });
+        if geo.is_some() {
+            prev = geo;
+        }
+    }
+    if pending_break && !out.is_empty() {
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Chuỗi thay cho một dấu ngắt CR/LF do PDFium sinh ra, quyết định bằng hình
+/// học của ký tự thật trước (`prev`) và sau (`next`) nó.
+fn break_filler(prev: Option<Geo>, next: Option<Geo>, last_ch: Option<char>) -> &'static str {
+    if last_ch.is_none() {
+        return ""; // đầu trang: không mở màn bằng dòng trống
+    }
+    let (Some(p), Some(n)) = (prev, next) else {
+        return "\r\n"; // không có hình học → giữ nguyên ý định của PDFium
+    };
+    // Chồng dọc: chỉ số dưới/trên vẫn chồng nhiều với chữ thường cùng dòng,
+    // còn dòng kế tiếp thì không chồng chút nào.
+    let overlap = p.top.min(n.top) - p.bottom.max(n.bottom);
+    let min_h = (p.top - p.bottom).min(n.top - n.bottom).max(0.01);
+    if overlap < 0.4 * min_h {
+        return "\r\n";
+    }
+    if last_ch.map(char::is_whitespace).unwrap_or(false) {
+        return ""; // đã có dấu cách rồi
+    }
+    // Hở ngang, tính cả chiều viết phải→trái (Ả Rập, Do Thái).
+    let gap = if n.left >= p.right {
+        n.left - p.right
+    } else if n.right <= p.left {
+        p.left - n.right
+    } else {
+        0.0
+    };
+    let h = (p.top - p.bottom).max(n.top - n.bottom).max(0.01);
+    if gap > 0.2 * h {
+        " "
+    } else {
+        ""
+    }
 }
 
 /// Tìm `query` trong toàn tài liệu. `case_sensitive=false` -> không phân biệt hoa thường.

@@ -375,6 +375,110 @@ mod line_tests {
         let lines = build_lines(row("ab", 10.0, 5.0, 3.0), 1.6);
         assert_eq!(text_of(&lines), "a b");
     }
+
+    // ---- Kiểm lại ngưỡng CJK 0,45 em KHÔNG làm hỏng các ca khác ----
+
+    /// Chuỗi glyph với bề rộng + khoảng hở riêng cho từng ký tự:
+    /// `(ký tự, rộng, hở so với ký tự trước)`.
+    fn mixed(items: &[(char, f32, f32)], size: f32) -> Vec<Glyph> {
+        let mut x = 0.0f32;
+        let mut out = Vec::new();
+        for &(c, w, gap) in items {
+            x += gap;
+            out.push(Glyph {
+                ch: c.to_string(),
+                left: x,
+                right: x + w,
+                bottom: 0.0,
+                top: size,
+                baseline: 0.0,
+                size,
+                bold: false,
+                italic: false,
+                color: [0, 0, 0],
+                invisible: false,
+                font: "F".into(),
+            });
+            x += w;
+        }
+        out
+    }
+
+    // Dòng TRỘN Latin + Hán: ngưỡng 0,45 em CHỈ áp cho cặp CJK–CJK. Ranh giới
+    // Latin↔Hán vẫn dùng ngưỡng Latin (0,15 em) nên dấu cách thật giữa
+    // "Wikipedia" và "日本語" không bị nuốt, còn bên trong "日本語" thì không
+    // có dấu cách nào mọc ra dù hộp glyph hở 0,3 em.
+    #[test]
+    fn mixed_latin_cjk_keeps_real_space_and_no_spurious_one() {
+        // "ab 日本語 cd": hở 0,3 em giữa các chữ Hán (bình thường),
+        // hở 0,5 em ở hai ranh giới (dấu cách thật).
+        let g = mixed(
+            &[
+                ('a', 5.0, 0.0),
+                ('b', 5.0, 0.5),
+                ('日', 10.0, 5.0),
+                ('本', 10.0, 3.0),
+                ('語', 10.0, 3.0),
+                ('c', 5.0, 5.0),
+                ('d', 5.0, 0.5),
+            ],
+            10.0,
+        );
+        assert_eq!(text_of(&build_lines(g, 1.6)), "ab 日本語 cd");
+    }
+
+    // Dấu cách nửa ô (0,5 em — dấu cách ASCII của font CJK) giữa 2 chữ Hán
+    // vẫn phải nhận ra: ngưỡng 0,45 em nằm NGAY DƯỚI nó, không được nâng lên.
+    #[test]
+    fn half_width_space_between_cjk_is_kept() {
+        let lines = build_lines(row("日本", 10.0, 10.0, 5.0), 1.6);
+        assert_eq!(text_of(&lines), "日 本");
+    }
+
+    // Dấu cách toàn phần U+3000 nằm NGAY TRONG danh sách ký tự (PDFium có trả
+    // về) — `page_glyphs` bỏ nó vì là khoảng trắng, nhưng nếu lọt vào đây thì
+    // nó là ký tự CJK: không được chèn thêm dấu cách quanh nó.
+    #[test]
+    fn ideographic_space_glyph_is_not_doubled() {
+        let g = mixed(
+            &[('日', 10.0, 0.0), ('\u{3000}', 10.0, 0.0), ('本', 10.0, 0.0)],
+            10.0,
+        );
+        assert_eq!(text_of(&build_lines(g, 1.6)), "日\u{3000}本");
+    }
+
+    // Tiếng Việt (chữ Latin có dấu, nhiều ký tự ngoài ASCII) KHÔNG được coi là
+    // CJK: hở 0,3 em giữa 2 từ vẫn phải thành dấu cách, còn trong một từ thì
+    // không.
+    #[test]
+    fn vietnamese_words_keep_latin_threshold() {
+        let g = mixed(
+            &[
+                ('T', 5.0, 0.0),
+                ('i', 5.0, 0.2),
+                ('ế', 5.0, 0.2),
+                ('n', 5.0, 0.2),
+                ('g', 5.0, 0.2),
+                ('V', 5.0, 3.0),
+                ('i', 5.0, 0.2),
+                ('ệ', 5.0, 0.2),
+                ('t', 5.0, 0.2),
+            ],
+            10.0,
+        );
+        assert_eq!(text_of(&build_lines(g, 1.6)), "Tiếng Việt");
+    }
+
+    // Dấu câu toàn phần (、。「」) nằm trong dải CJK và chỉ chiếm nửa ô nên hở
+    // tới ~0,4 em: không được biến thành dấu cách.
+    #[test]
+    fn cjk_punctuation_gap_is_not_a_space() {
+        let g = mixed(
+            &[('日', 10.0, 0.0), ('、', 5.0, 0.0), ('本', 10.0, 4.0)],
+            10.0,
+        );
+        assert_eq!(text_of(&build_lines(g, 1.6)), "日、本");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,8 +1456,12 @@ pub fn export_text_range(
     for &p in &list {
         let page = doc.pages().get(p).map_err(|e| err(format!("trang {}: {e}", p + 1)))?;
         if let Ok(t) = page.text() {
+            // `PdfPageText::all()` chỉ lấy chữ trong hộp `(0, 0, w, h)` nên mất
+            // sạch chữ ở trang xoay 90/270 hoặc có CropBox gốc khác (0,0), lại
+            // để PDFium tự đoán chỗ ngắt dòng (dính chữ). Dùng chung bộ ghép
+            // với `extract_text` để .txt xuất ra khớp với chữ người dùng thấy.
             // U+0002 = gạch nối cuối dòng (PDFium) → "-" (không để ký tự điều khiển).
-            all.push_str(&t.all().replace('\u{2}', "-"));
+            all.push_str(&crate::text::all_page_text(&t).replace('\u{2}', "-"));
         }
         all.push_str("\n\n");
     }

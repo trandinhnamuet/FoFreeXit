@@ -1,34 +1,23 @@
 //! Lệnh Tauri cho Form mức Foxit (điền trực tiếp trên trang, tạo/sửa field,
 //! nhận diện field, reset, nhập/xuất FDF/XFDF/XML/CSV/TXT).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ff_engine::{ButtonAction, FieldEdit, FieldKind, FieldSpec, FillValue};
 use serde::{Deserialize, Serialize};
 use tauri_plugin_dialog::DialogExt;
 
-/// lopdf cần trailer chuẩn — file lạ thì chuẩn hoá qua qpdf ra file tạm.
-fn for_lopdf(input: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
-    let p = PathBuf::from(input);
-    if lopdf::Document::load(&p).is_ok() {
-        return Ok((p, None));
-    }
-    let norm = std::env::temp_dir().join(format!(
-        "ff_formx_{}_{}.pdf",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-    ));
-    ff_engine::repair(&p, &norm).map_err(|e| e.to_string())?;
-    Ok((norm.clone(), Some(norm)))
-}
-
+/// Gọi `f` với đường dẫn tệp nguồn.
+///
+/// Trước đây hàm này thử `lopdf::Document::load` để quyết định có cần chuẩn
+/// hoá qua qpdf không — tức PHÂN TÍCH TOÀN BỘ tệp rồi vứt kết quả đi, để ngay
+/// sau đó engine phân tích lại từ đầu. Với tệp lớn đó là nguyên một lần phân
+/// tích thừa (+4,7 s trên sổ tay IRS 126 trang, ngay trong loạt lệnh lúc mở).
+/// Mọi hàm engine gọi qua đây đều vào `pdfobj::load` / `pdfobj::open_for_write`,
+/// mà hai hàm đó ĐÃ tự chuẩn hoá qua qpdf khi lopdf từ chối tệp — xem test
+/// `readers_recover_from_broken_startxref`.
 fn with_lopdf<T>(input: &str, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
-    let (src, tmp) = for_lopdf(input)?;
-    let r = f(&src);
-    if let Some(t) = tmp {
-        let _ = std::fs::remove_file(t);
-    }
-    r
+    f(Path::new(input))
 }
 
 /// Chạy việc nặng ngoài luồng chính (lệnh sync của Tauri chạy trên main thread → đơ UI).
@@ -108,7 +97,13 @@ pub struct WidgetDto {
 #[tauri::command]
 pub async fn formx_widgets(path: String) -> Result<Vec<WidgetDto>, String> {
     // Ngoài luồng UI: lopdf nạp cả tài liệu (file lớn mất vài trăm ms).
-    let list = blocking(move || with_lopdf(&path, |p| ff_engine::list_widgets(p).map_err(|e| e.to_string()))).await?;
+    //
+    // KHÔNG đi qua `with_lopdf`: phép thử "lopdf mở được chưa?" của nó phân
+    // tích TOÀN BỘ tệp rồi vứt kết quả đi, nên tệp lớn bị phân tích HAI lần
+    // (đo được +4,7 s trên sổ tay IRS 126 trang, ngay trong loạt lệnh lúc mở
+    // tài liệu). `list_widgets` → `pdfobj::load` đã tự chuẩn hoá qua qpdf khi
+    // lopdf không đọc được, nên phép thử ấy là thừa.
+    let list = blocking(move || ff_engine::list_widgets(Path::new(&path)).map_err(|e| e.to_string())).await?;
     Ok(list
         .into_iter()
         .map(|w| WidgetDto {

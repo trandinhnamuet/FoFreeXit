@@ -49,6 +49,30 @@ impl PagePlanEntry {
     }
 }
 
+/// Khổ trang nhỏ nhất/lớn nhất cho trang trắng, theo điểm PDF.
+///
+/// Đặc tả PDF giới hạn mỗi cạnh ở 14400 pt (200 inch); dưới 72 pt (1 inch) thì
+/// trang gần như vô dụng. `create::blank_pdf` đã kẹp đúng khoảng này — trước
+/// đây `build_document` thì KHÔNG, nên `PageSource::Blank { width_pt: 1e9, .. }`
+/// vẫn tạo ra trang vượt xa giới hạn mà hàm vẫn báo thành công.
+const BLANK_MIN_PT: f32 = 72.0;
+const BLANK_MAX_PT: f32 = 14400.0;
+
+/// Kẹp khổ trang trắng về khoảng hợp lệ (GIỐNG `blank_pdf` — kẹp, không báo
+/// lỗi, để thao tác "chèn trang trắng" ở UI không gãy vì một con số lẻ).
+/// Riêng NaN/∞ thì không có giá trị kẹp nào có nghĩa → báo lỗi.
+fn clamp_blank_size(width_pt: f32, height_pt: f32) -> Result<(f32, f32), EngineError> {
+    if !width_pt.is_finite() || !height_pt.is_finite() {
+        return Err(EngineError::Pdfium(format!(
+            "khổ trang trắng không hợp lệ: {width_pt} x {height_pt} pt"
+        )));
+    }
+    Ok((
+        width_pt.clamp(BLANK_MIN_PT, BLANK_MAX_PT),
+        height_pt.clamp(BLANK_MIN_PT, BLANK_MAX_PT),
+    ))
+}
+
 fn rotation_to_enum(deg: i32) -> PdfPageRenderRotation {
     match ((deg % 360) + 360) % 360 {
         90 => PdfPageRenderRotation::Degrees90,
@@ -140,9 +164,10 @@ pub(crate) fn build_document_ex(
                     .map_err(|e| EngineError::Pdfium(format!("copy trang {src_index}: {e}")))?;
             }
             PageSource::Blank { width_pt, height_pt } => {
+                let (w, h) = clamp_blank_size(*width_pt, *height_pt)?;
                 dest.pages_mut()
                     .create_page_at_index(
-                        PdfPagePaperSize::Custom(PdfPoints::new(*width_pt), PdfPoints::new(*height_pt)),
+                        PdfPagePaperSize::Custom(PdfPoints::new(w), PdfPoints::new(h)),
                         dest_index,
                     )
                     .map_err(|e| EngineError::Pdfium(format!("tạo trang trắng: {e}")))?;

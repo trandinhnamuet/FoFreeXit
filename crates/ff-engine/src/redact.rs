@@ -91,8 +91,45 @@ impl Default for RedactStyle {
     }
 }
 
+/// CHẶN redact theo VÙNG trên trang vẽ chữ bằng font Type3.
+///
+/// Cuối hàm redact là `page.regenerate_content()`: PDFium dựng lại content
+/// stream của trang, mà bộ sinh của nó KHÔNG ghi lại nổi lệnh vẽ chữ Type3 (bỏ
+/// dở sau `BT … Tm`, mất cả `Tf` lẫn `Tj`). Hậu quả: bôi đen một dòng trên
+/// trang như vậy là XOÁ SẠCH chữ của cả trang — kể cả phần người dùng muốn
+/// giữ — mà hàm vẫn trả `Ok` và báo "đã redact". Đây đúng lỗ hổng mà
+/// `apply_edits` đã chặn (xem `edit.rs`), chỉ khác là ở đây nó mất dữ liệu
+/// trong chính thao tác bảo mật. Chrome/Edge "In ra PDF" xuất chữ Trung–Nhật–
+/// Hàn bằng Type3 nên lớp tài liệu này rất phổ biến.
+///
+/// Vì sao TỪ CHỐI chứ không âm thầm làm tiếp / không tự rasterise:
+/// - Để nguyên = mất chữ im lặng, không thể hoàn tác.
+/// - Rasterise cả trang (render ra ảnh, bôi đen pixel) nghe hợp lý nhưng phải
+///   tự ánh xạ điểm PDF ↔ pixel qua CropBox + `/Rotate`; sai một bước là
+///   vùng bôi đen LỆCH và nội dung mật còn nguyên trong ảnh — hỏng âm thầm,
+///   tệ hơn hẳn báo lỗi, nên không làm ở vòng này.
+/// - Người dùng VẪN redact được trang đó: chế độ **nguyên trang**
+///   (`whole_page`, nút "Bôi đen cả trang" của UI) xoá mọi object rồi phủ khối
+///   màu, không còn gì để Type3 làm mất — nên chế độ đó không bị chặn.
+///
+/// Dùng `page_or_form_uses_type3_font` (tính cả Form XObject) cho khớp với
+/// `apply_edits`: thà chặn thừa còn hơn ghi ra file mất chữ.
+fn refuse_type3_page(input: &Path, page_index: u16, whole_page: bool) -> Result<(), EngineError> {
+    if whole_page || !crate::tounicode::page_or_form_uses_type3_font(input, page_index) {
+        return Ok(());
+    }
+    Err(EngineError::Pdfium(
+        "trang này vẽ chữ bằng font Type3 (thường gặp ở PDF in từ Chrome/Edge có chữ Trung–Nhật–Hàn): \
+         bôi đen theo vùng sẽ làm MẤT TOÀN BỘ chữ của trang, nên đã dừng để giữ nguyên file. \
+         Hãy dùng chế độ bôi đen NGUYÊN TRANG cho trang này."
+            .into(),
+    ))
+}
+
 /// Xoá thật nội dung trong các vùng `areas` (điểm PDF) trên trang `page_index`,
 /// ghi ra `output`. Trả về số object đã xoá/bôi đen (để UI báo cáo).
+///
+/// Trang vẽ chữ bằng font Type3 bị từ chối — xem `refuse_type3_page`.
 pub fn redact_areas(
     pdfium: &Pdfium,
     input: &Path,
@@ -108,6 +145,9 @@ pub fn redact_areas(
 /// NGUYÊN TRANG (`whole_page`: xoá mọi object + chú thích của trang, phủ khối
 /// màu toàn MediaBox — Foxit "Redact Page"). Chú thích (comment/link/field)
 /// chạm vùng redact cũng bị xoá khỏi trang.
+///
+/// Trang vẽ chữ bằng font **Type3** bị TỪ CHỐI ở chế độ vùng (xem
+/// `refuse_type3_page`); chế độ nguyên trang vẫn chạy.
 #[allow(clippy::too_many_arguments)]
 pub fn redact_areas_styled(
     pdfium: &Pdfium,
@@ -119,6 +159,7 @@ pub fn redact_areas_styled(
     output: &Path,
     password: Option<&str>,
 ) -> Result<usize, EngineError> {
+    refuse_type3_page(input, page_index, whole_page)?;
     let err = |e: PdfiumError| EngineError::Pdfium(format!("redact: {e}"));
     let mut areas_owned: Vec<Rect> = areas.to_vec();
     if whole_page {
