@@ -721,7 +721,7 @@ fn add_text_annotations(
     if specs.is_empty() {
         crate::pdfobj::sync_max_id(&mut doc);
         doc.save(path)
-            .map_err(|e| EngineError::Pdfium(format!("lopdf save: {e}")))?;
+            .map_err(|e| EngineError::Pdfium(format!("lưu chú thích: {e}")))?;
         return Ok(());
     }
 
@@ -767,7 +767,7 @@ fn add_text_annotations(
 
     crate::pdfobj::sync_max_id(&mut doc);
     doc.save(path)
-        .map_err(|e| EngineError::Pdfium(format!("lopdf save: {e}")))?;
+        .map_err(|e| EngineError::Pdfium(format!("lưu chú thích: {e}")))?;
     Ok(())
 }
 
