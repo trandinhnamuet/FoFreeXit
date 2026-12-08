@@ -454,7 +454,7 @@ fn links_create_delete_on_rotated_cropped_page() {
         })
         .collect();
     assert_eq!(subtypes, vec!["Text", "Link"]);
-    let chk = std::process::Command::new("D:/FoFreeXit/FoFreeXit/qpdf/bin/qpdf.exe").arg("--check").arg(&out2).output().unwrap();
+    let chk = std::process::Command::new(ff_engine::find_qpdf().expect("không tìm thấy qpdf")).arg("--check").arg(&out2).output().unwrap();
     assert!(chk.status.success(), "{}", String::from_utf8_lossy(&chk.stdout));
 }
 
