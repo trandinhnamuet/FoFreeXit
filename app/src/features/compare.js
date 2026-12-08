@@ -16,6 +16,7 @@
     gen: 0,           // thế hệ bố cục (đổi zoom/kích thước → render lại)
     obs: null, queue: [], active: 0,
     running: false,
+    runSeq: 0,
     lastOpts: null,
   };
   const stage = $("compareStage");
@@ -97,21 +98,29 @@
     async function refreshFile(side) {
       const f = files[side];
       const el = q(side === "old" ? "#cmpOldName" : "#cmpNewName");
+      const request = (f.request || 0) + 1;
+      f.request = request;
       if (!f.path) {
+        f.count = null;
         el.textContent = t("cmp.noFile");
         el.classList.add("empty");
         el.title = "";
         return;
       }
       el.classList.remove("empty");
-      el.textContent = shortName(f.path);
-      el.title = f.path;
+      const path = f.path;
+      f.count = null;
+      el.textContent = shortName(path);
+      el.title = path;
       try {
-        f.count = await pageCountOf(f.path);
-        el.textContent = `${shortName(f.path)} — ${t("cmp.pagesCount", { n: f.count })}`;
+        const count = await pageCountOf(path);
+        if (f.request !== request || f.path !== path) return;
+        f.count = count;
+        el.textContent = `${shortName(path)} — ${t("cmp.pagesCount", { n: count })}`;
       } catch (e) {
+        if (f.request !== request || f.path !== path) return;
         f.count = null;
-        err.textContent = t("cmp.errOpen", { name: shortName(f.path), e });
+        err.textContent = t("cmp.errOpen", { name: shortName(path), e });
       }
     }
     const pick = async (side) => {
@@ -179,10 +188,13 @@
 
   function closeStage() {
     if (stage.classList.contains("hidden")) return;
+    cmp.runSeq++;
     if (cmp.running) invoke("compare_cancel").catch(() => {});
     if (cmp.obs) { cmp.obs.disconnect(); cmp.obs = null; }
     cmp.gen++;
     cmp.queue = [];
+    cmp.res = null;
+    $("cmpExport").disabled = true;
     $("cmpRows").innerHTML = "";
     $("cmpList").innerHTML = "";
     stage.classList.add("hidden");
@@ -201,7 +213,11 @@
 
   async function runCompare(oldPath, newPath, opts) {
     if (!showStage()) return;
+    const runSeq = ++cmp.runSeq;
+    const current = () => cmp.runSeq === runSeq && !stage.classList.contains("hidden");
     cmp.running = true;
+    cmp.res = null;
+    $("cmpExport").disabled = true;
     cmp.lastOpts = opts;
     $("cmpOldHead").textContent = shortName(oldPath);
     $("cmpOldHead").title = oldPath;
@@ -221,6 +237,7 @@
       const ev = window.__TAURI__ && window.__TAURI__.event;
       if (ev) {
         unlisten = await ev.listen("compare-progress", (e) => {
+          if (!current()) return;
           const p = e.payload || {};
           const w = W[p.stage] || [0, 1];
           const f = p.total ? p.done / p.total : 0;
@@ -229,7 +246,9 @@
       }
     } catch (_) {}
     try {
+      if (!current()) return;
       const res = await invoke("compare_run", { oldPath, newPath, options: opts });
+      if (!current()) return;
       cmp.res = res;
       cmp.oldPath = oldPath;
       cmp.newPath = newPath;
@@ -238,11 +257,13 @@
       cmp.filter = new Set(KINDS);
       setBusy(false);
       buildAll();
+      $("cmpExport").disabled = false;
       $("status").textContent = res.summary.total
         ? t("cmp.doneStatus", { n: res.summary.total, s: (res.elapsedMs / 1000).toFixed(1) })
         : t("cmp.noDiffStatus");
       if (res.changes.length) selectChange(visibleChanges()[0].id, true);
     } catch (e) {
+      if (!current()) return;
       setBusy(false);
       const msg = String(e);
       if (msg.includes("compare-cancelled")) {
@@ -253,7 +274,7 @@
       cmp.res = null;
       closeStage();
     } finally {
-      cmp.running = false;
+      if (cmp.runSeq === runSeq || (cmp.runSeq === runSeq + 1 && stage.classList.contains("hidden"))) cmp.running = false;
       if (unlisten) unlisten();
     }
   }
@@ -462,6 +483,7 @@
   }
 
   function setZoom(z) {
+    if (!cmp.res) return;
     cmp.zoom = Math.max(0.5, Math.min(4, Math.round(z * 100) / 100));
     buildRows(true);
     if (cmp.sel >= 0) selectChange(cmp.sel, false);
@@ -470,10 +492,12 @@
   // ---------------- Xuất báo cáo ----------------
 
   async function exportReport() {
-    if (!cmp.res) return;
+    if (!cmp.res || cmp.running) return;
+    const runSeq = cmp.runSeq;
+    const current = () => cmp.runSeq === runSeq && !stage.classList.contains("hidden") && !!cmp.res && !cmp.running;
     const base = shortName(cmp.newPath).replace(/\.pdf$/i, "");
     const out = await invoke("pick_save_as", { ext: "pdf", name: `${base}-${t("cmp.reportSuffix")}.pdf` });
-    if (!out) return;
+    if (!out || !current()) return;
     const L = (k) => t("cmp.rep." + k);
     const labels = {
       title: L("title"), oldFile: L("oldFile"), newFile: L("newFile"),
@@ -488,17 +512,19 @@
     $("status").textContent = t("cmp.exporting");
     try {
       const st = await invoke("compare_export_report", { output: out, oldName: shortName(cmp.oldPath), newName: shortName(cmp.newPath), labels });
+      if (!current()) return;
       $("status").textContent = t("cmp.exported", { name: shortName(out), n: st.annotations });
       const open = await confirmModal(t("cmp.exportedTitle"), t("cmp.exportedAsk", { name: shortName(out) }), t("cmp.openReport"));
+      if (!current()) return;
       if (open) {
         if (window.Shell && Shell.confirmDiscardChanges && !Shell.confirmDiscardChanges()) return;
         closeStage();
         await loadDocument(out);
       }
     } catch (e) {
-      $("status").textContent = t("cmp.errExport", { e });
+      if (current()) $("status").textContent = t("cmp.errExport", { e });
     } finally {
-      $("cmpExport").disabled = false;
+      if (current()) $("cmpExport").disabled = false;
     }
   }
 
