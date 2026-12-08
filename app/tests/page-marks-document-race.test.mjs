@@ -59,6 +59,23 @@ test("stamp dialog cannot apply its old PDF after the save picker", async () => 
   assert.equal(applies, 0);
 });
 
+test("page mark save does not report success when its output cannot be reopened", async () => {
+  const state = { path: "old.pdf" };
+  const messages = [];
+  const button = { disabled: false };
+  const context = {
+    state,
+    invoke: async () => "output.pdf",
+    t: (key) => key,
+    status: (message) => messages.push(message),
+    closeModal() {},
+    loadDocument: async () => "error",
+  };
+  runInNewContext("let documentLoadSeq = 0;\n" + block("  async function applyAndOpen(box, run, doneMsg, source) {", "\n  //"), context);
+  await context.applyAndOpen({ querySelector: () => button }, async () => {}, () => "saved", { path: "old.pdf", seq: 0 });
+  assert.equal(messages.includes("saved"), false);
+});
+
 test("a confirmation for an old PDF cannot open a page mark dialog on a new PDF", async () => {
   const state = { path: "old.pdf" };
   let finishConfirm;

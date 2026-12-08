@@ -63,6 +63,28 @@ test("fill and sign cannot apply old marks to a PDF opened during the save picke
   assert.equal(fs.items.length, 1);
 });
 
+test("fill and sign keeps unsaved marks when the saved PDF cannot be reopened", async () => {
+  const fs = { items: [{ kind: "text", page: 0, x: 10, top: 10, text: "draft", fontSize: 12 }], sel: null, undo: [] };
+  const state = { path: "old.pdf", sigCount: 0, pages: [{ heightPt: 800 }] };
+  const messages = [];
+  const context = {
+    state, fs,
+    needDoc: () => true,
+    t: (key) => key,
+    status: (message) => messages.push(message),
+    shortName: String,
+    invoke: (name) => Promise.resolve(name === "pick_save_pdf" ? "saved.pdf" : 1),
+    loadDocument: async () => "error",
+  };
+  const fsStart = source.indexOf("  async function fsApply() {");
+  const fsEnd = source.indexOf("\n  //", fsStart);
+  assert.ok(fsStart >= 0 && fsEnd > fsStart);
+  runInNewContext("let documentLoadSeq = 0;\n" + source.slice(fsStart, fsEnd), context);
+  await context.fsApply();
+  assert.equal(fs.items.length, 1);
+  assert.equal(messages.includes("sx.fsDone"), false);
+});
+
 test("signature verification from an earlier load of the same PDF is ignored", async () => {
   const state = { path: "same.pdf", sigCount: 0 };
   let finishVerify;

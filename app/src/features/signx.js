@@ -386,8 +386,7 @@
     try {
       const n = await invoke("fillsign_apply", { input: docPath, output: out, items, password: null });
       if (!current()) return;
-      fs.items = []; fs.sel = null; fs.undo = [];
-      await loadDocument(out);
+      if (await loadDocument(out) !== "ok") return;
       status(t("sx.fsDone", { n, file: shortName(out) }));
     } catch (e) {
       if (current()) status(t("sx.fsErr", { e }));
@@ -976,8 +975,8 @@
         if (!current()) return;
         rememberId(idPath, idInfo.commonName);
         closeModal();
+        if (await loadDocument(out) !== "ok") return;
         sx.rect = null;
-        await loadDocument(out);
         status(t("sx.signDone", { file: shortName(out) }));
         verifyPanel(out);
       } catch (e) {

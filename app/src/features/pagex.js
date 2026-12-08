@@ -222,7 +222,7 @@
       await run(out);
       if (!current()) return;
       closeModal();
-      await loadDocument(out);
+      if (await loadDocument(out) !== "ok") return;
       status(doneMsg(out));
     } catch (e) {
       if (!current()) return;
@@ -730,7 +730,7 @@
     try {
       await invoke("pagex_marks_remove", { input: base.path, kind, output: out, password: null });
       if (!current()) return;
-      await loadDocument(out);
+      if (await loadDocument(out) !== "ok") return;
       status(t("pagex.remove.done." + kind, { name: shortName(out) }));
     } catch (e) {
       if (current()) status(t("pagex.err", { e }));
