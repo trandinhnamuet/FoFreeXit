@@ -58,3 +58,21 @@ test("stamp dialog cannot apply its old PDF after the save picker", async () => 
   await applying;
   assert.equal(applies, 0);
 });
+
+test("a confirmation for an old PDF cannot open a page mark dialog on a new PDF", async () => {
+  const state = { path: "old.pdf" };
+  let finishConfirm;
+  let opened = 0;
+  const context = {
+    state,
+    confirmUnsavedAnnots: () => new Promise((resolve) => { finishConfirm = resolve; }),
+    openStampDialog: () => { opened++; },
+  };
+  const code = block("  async function openAddDialog(kind, update) {", "\n  //");
+  runInNewContext("let documentLoadSeq = 0;\n" + code, context);
+  const opening = context.openAddDialog("watermark", false);
+  state.path = "new.pdf";
+  finishConfirm(true);
+  await opening;
+  assert.equal(opened, 0);
+});

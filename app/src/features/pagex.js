@@ -96,7 +96,10 @@
 
   async function openAddDialog(kind, update) {
     if (!state.path) { status(t("pagex.openFirst")); return; }
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
     if (!(await confirmUnsavedAnnots())) return;
+    if (state.path !== path || documentLoadSeq !== loadSeq) return;
     if (kind === "watermark") openStampDialog("watermark", update);
     else if (kind === "background") openStampDialog("background", update);
     else if (kind === "headerFooter") openHfDialog(update);
