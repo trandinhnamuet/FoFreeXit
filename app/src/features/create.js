@@ -335,7 +335,7 @@
       try {
         const res = await run(t(ocr ? "create.runningOcr" : "create.running"), () =>
           invoke("create_from_images", { images, setup, output: out, ocr }));
-        if (!res) return;
+        if (!res) { cleanup(); return; }
         cleanup();
         const msg = res.words != null
           ? t("create.doneOcr", { n: res.pages, w: res.words, file: shortName(out) })
