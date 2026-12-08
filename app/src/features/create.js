@@ -165,8 +165,12 @@
 
   async function openExportDialog(fmt) {
     if (!hasDoc()) return;
+    const docPath = state.path;
+    const docSeq = documentLoadSeq;
+    const current = () => state.path === docPath && documentLoadSeq === docSeq;
     const spec = EXPORTS[fmt];
     const tl = await getTools();
+    if (!current()) return;
     const body = spec.fields.map((f) => FIELD_HTML[f](spec, tl)).join("")
       + (spec.note ? `<p class="muted">${escapeHtml(t(spec.note))}</p>` : "")
       + `<div class="err" id="crErr"></div>
@@ -178,6 +182,7 @@
     if (q) q.addEventListener("input", () => { box.querySelector("#crQualVal").textContent = q.value; });
     box.querySelector("#crCancel").addEventListener("click", closeModal);
     box.querySelector("#crOk").addEventListener("click", async () => {
+      if (!current()) { closeModal(); return; }
       const r = readRange(box);
       if (r.error) { box.querySelector("#crErr").textContent = r.error; return; }
       const val = (sel) => { const el = box.querySelector(sel); return el ? el.value : undefined; };
@@ -193,19 +198,19 @@
       closeModal();
       const target = spec.dir
         ? await invoke("pick_dir")
-        : await invoke("pick_save_as", { ext: spec.ext, name: baseName(state.path) + "." + spec.ext });
-      if (!target) return;
+        : await invoke("pick_save_as", { ext: spec.ext, name: baseName(docPath) + "." + spec.ext });
+      if (!target || !current()) return;
       const label = t(spec.title);
       try {
         const res = await run(t("create.exp.running", { what: label }), () =>
-          invoke("export_run", { input: state.path, format: fmt, opts, target }));
-        if (!res) return;
+          invoke("export_run", { input: docPath, format: fmt, opts, target }));
+        if (!res || !current()) return;
         const engine = res.engine === "libreoffice" ? " — " + t("conv.engineLibreOffice") : "";
         say(spec.dir
           ? t("create.exp.doneImages", { n: res.files.length, dir: target })
           : t("create.exp.done", { what: label, file: shortName(target) }) + engine);
       } catch (e) {
-        say(t("create.exp.error", { what: label, e: errText(e) }));
+        if (current()) say(t("create.exp.error", { what: label, e: errText(e) }));
       }
     });
   }
