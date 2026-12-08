@@ -362,11 +362,15 @@
 
   async function fsApply() {
     if (!fs.items.length || !needDoc()) return;
+    const docPath = state.path;
+    const docSeq = documentLoadSeq;
+    const current = () => state.path === docPath && documentLoadSeq === docSeq;
     // Điền & Ký ghi lại toàn bộ tệp → chữ ký số đã có sẽ HỎNG (như Foxit: cảnh báo trước).
     if (state.sigCount > 0 &&
         !(await confirmModal(t("sx.fsSignedTitle"), t("sx.fsSignedMsg", { n: state.sigCount }), t("sx.fsSignedOk")))) return;
+    if (!current()) return;
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || !current()) return;
     const items = fs.items.map((it) => {
       const p = state.pages[it.page];
       if (it.kind === "text") {
@@ -380,12 +384,13 @@
     });
     status(t("sx.fsApplying"));
     try {
-      const n = await invoke("fillsign_apply", { input: state.path, output: out, items, password: null });
+      const n = await invoke("fillsign_apply", { input: docPath, output: out, items, password: null });
+      if (!current()) return;
       fs.items = []; fs.sel = null; fs.undo = [];
       await loadDocument(out);
       status(t("sx.fsDone", { n, file: shortName(out) }));
     } catch (e) {
-      status(t("sx.fsErr", { e }));
+      if (current()) status(t("sx.fsErr", { e }));
     }
   }
 
@@ -722,14 +727,22 @@
   async function openSign() {
     if (!needDoc()) return;
     if (state.editMode) { status(t("sx.sigLeaveEdit")); return; }
+    const docPath = state.path;
+    const docSeq = documentLoadSeq;
     let fields = [];
-    try { fields = await invoke("signx_list_fields", { input: state.path }); } catch (_) {}
+    try { fields = await invoke("signx_list_fields", { input: docPath }); } catch (_) {}
+    if (state.path !== docPath || documentLoadSeq !== docSeq) return;
     const empty = fields.filter((f) => !f.signed);
-    if (empty.length) openDigitalSignDialog({ fields: empty });
+    if (empty.length) openDigitalSignDialog({ fields: empty, docPath, docSeq });
     else startSigDraw();
   }
 
   function openDigitalSignDialog(ctx) {
+    const docPath = ctx.docPath || state.path;
+    const docSeq = ctx.docSeq ?? documentLoadSeq;
+    const current = () => state.path === docPath && documentLoadSeq === docSeq;
+    if (!current()) return;
+    ctx = Object.assign({}, ctx, { docPath, docSeq });
     const opts = Object.assign({ showName: true, showDate: true, showReason: true, showLocation: true, showLabels: true, apMode: "text", sigId: null, reason: "", location: "", contact: "" }, lsGet(LS_SIGOPT, {}));
     const ids = recentIds();
     const lib = sigLib().filter((s) => s.kind === "sig");
@@ -848,17 +861,22 @@
       }
     }
     async function loadIdInfo() {
+      if (!current()) return;
       idInfo = null;
       q("#sxIdInfo").textContent = "";
       q("#sxIdInfo").classList.remove("warn");
       if (!idPath) { preview(); return; }
       const isPem = /\.pem$/i.test(idPath);
+      const requestPath = idPath;
       q("#sxIdPw").disabled = isPem;
       try {
-        idInfo = await invoke("signx_id_info", { path: idPath, password: isPem ? null : q("#sxIdPw").value });
+        const info = await invoke("signx_id_info", { path: requestPath, password: isPem ? null : q("#sxIdPw").value });
+        if (!current() || idPath !== requestPath) return;
+        idInfo = info;
         q("#sxIdInfo").textContent = t("sx.idInfo", { cn: idInfo.commonName, issuer: idInfo.selfSigned ? t("sx.idSelfSigned") : idInfo.issuer, until: idInfo.notAfter });
         if (idInfo.expired) { q("#sxIdInfo").textContent += " — " + t("sx.idExpired"); q("#sxIdInfo").classList.add("warn"); }
       } catch (e) {
+        if (!current() || idPath !== requestPath) return;
         if (!isPem && !q("#sxIdPw").value) q("#sxIdInfo").textContent = t("sx.idNeedPw");
         else { q("#sxIdInfo").textContent = t("sx.err", { e }); q("#sxIdInfo").classList.add("warn"); }
       }
@@ -872,7 +890,7 @@
     });
     q("#sxIdBrowse").addEventListener("click", async () => {
       const p = await invoke("signx_pick_id");
-      if (!p) return;
+      if (!p || !current()) return;
       idPath = p;
       const opt = document.createElement("option");
       opt.value = "x"; opt.textContent = shortName(p);
@@ -906,13 +924,15 @@
       if (i >= 0) { q("#sxId").value = String(i); idPath = ctx.justCreated; }
     }
     q("#sxSignOk").addEventListener("click", async () => {
+      if (!current()) { closeModal(); return; }
       const err = q("#sxSignErr");
       err.textContent = "";
       if (!idPath) { err.textContent = t("sx.errNoId"); return; }
       const isPem = /\.pem$/i.test(idPath);
       try {
         idInfo = await invoke("signx_id_info", { path: idPath, password: isPem ? null : q("#sxIdPw").value });
-      } catch (e) { err.textContent = t("sx.err", { e }); return; }
+      } catch (e) { if (current()) err.textContent = t("sx.err", { e }); return; }
+      if (!current()) return;
       const mode = q("#sxAp").value;
       const fsel = q("#sxField");
       const fieldName = fsel && fsel.value !== "__new" ? fsel.value : null;
@@ -940,7 +960,7 @@
         sigId: sigImg ? sigImg.id : null, reason: q("#sxReason").value, location: q("#sxLocation").value, contact: q("#sxContact").value,
       });
       const out = await invoke("pick_save_pdf");
-      if (!out) return;
+      if (!out || !current()) return;
       const req = {
         idPath, password: isPem ? null : q("#sxIdPw").value,
         reason: q("#sxReason").value.trim(), location: q("#sxLocation").value.trim(), contactInfo: q("#sxContact").value.trim(),
@@ -949,7 +969,8 @@
       q("#sxSignOk").disabled = true;
       err.textContent = t("sx.signing");
       try {
-        await invoke("signx_sign", { input: state.path, output: out, req });
+        await invoke("signx_sign", { input: docPath, output: out, req });
+        if (!current()) return;
         rememberId(idPath, idInfo.commonName);
         closeModal();
         sx.rect = null;
@@ -957,6 +978,7 @@
         status(t("sx.signDone", { file: shortName(out) }));
         verifyPanel(out);
       } catch (e) {
+        if (!current()) return;
         q("#sxSignOk").disabled = false;
         err.textContent = t("sx.errSign", { e });
       }
