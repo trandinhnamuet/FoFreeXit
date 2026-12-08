@@ -2,6 +2,8 @@
 # Thu muc build phu (CARGO_TARGET_DIR rieng khi chay song song)
 /target-*
 /app/src-tauri/target-*
+# Thu muc tam cua bo kiem thu dau-cuoi (WebView2 user data)
+/scripts/e2e/run/
 **/*.rs.bk
 Cargo.lock.bak
 
