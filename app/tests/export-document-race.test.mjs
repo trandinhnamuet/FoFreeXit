@@ -70,3 +70,58 @@ test("export picker cannot run against a PDF opened after the dialog was created
   await exporting;
   assert.deepEqual(calls, ["pick_save_as"]);
 });
+
+test("OCR picker cannot process a PDF opened after the OCR dialog was created", async () => {
+  const state = { path: "old.pdf" };
+  let finishPicker;
+  const listeners = new Map();
+  const fields = {
+    "#crCancel": { addEventListener() {} },
+    "#crOk": { addEventListener: (_name, fn) => listeners.set("ok", fn) },
+    "#crLang": { value: "eng" },
+    "#crSkip": { checked: true },
+    "#crPre": { checked: true },
+  };
+  const context = {
+    state,
+    hasDoc: () => true,
+    modal: () => ({ classList: { add() {} }, querySelector: (s) => fields[s] }),
+    $: () => ({ value: "eng" }),
+    t: (s) => s,
+    escapeHtml: String,
+    langOptions: () => "",
+    rangeHtml: () => "",
+    wireRange() {},
+    readRange: () => ({ pages: [0] }),
+    closeModal() {},
+    baseName: (s) => s.replace(/\.pdf$/, ""),
+    pickSavePdf: () => new Promise((resolve) => { finishPicker = resolve; }),
+    run: () => assert.fail("stale OCR must not run"),
+  };
+  const ocrStart = source.indexOf("  async function openOcrDialog() {");
+  const ocrEnd = source.indexOf("  async function ocrImage() {", ocrStart);
+  assert.ok(ocrStart >= 0 && ocrEnd > ocrStart);
+  runInNewContext("let documentLoadSeq = 0;\n" + source.slice(ocrStart, ocrEnd), context);
+  await context.openOcrDialog();
+  const processing = listeners.get("ok")();
+  state.path = "new.pdf";
+  finishPicker("output.pdf");
+  await processing;
+});
+
+test("cancelled result opening preserves the current document status", async () => {
+  const status = { textContent: "" };
+  const context = {
+    window: { Shell: null },
+    say: (message) => { status.textContent = message; },
+    $: () => status,
+    loadDocument: async () => { status.textContent = "new document"; return "cancelled"; },
+    clearHint: () => assert.fail("cancelled opening must preserve the current hint"),
+  };
+  const resultStart = source.indexOf("  async function openResult(path, msg) {");
+  const resultEnd = source.indexOf("  async function pickSavePdf(name) {", resultStart);
+  assert.ok(resultStart >= 0 && resultEnd > resultStart);
+  runInNewContext(source.slice(resultStart, resultEnd), context);
+  await context.openResult("old-output.pdf", "old result");
+  assert.equal(status.textContent, "new document");
+});

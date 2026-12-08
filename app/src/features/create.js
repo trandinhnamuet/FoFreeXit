@@ -49,7 +49,7 @@
   async function openResult(path, msg) {
     say(msg);
     if (window.Shell && Shell.confirmDiscardChanges && !Shell.confirmDiscardChanges()) return;
-    await loadDocument(path);
+    if (await loadDocument(path) !== "ok") return;
     $("status").textContent = msg;
     clearHint();
   }
@@ -586,6 +586,9 @@
   // ---------- OCR ----------
   async function openOcrDialog() {
     if (!hasDoc()) return;
+    const docPath = state.path;
+    const docSeq = documentLoadSeq;
+    const current = () => state.path === docPath && documentLoadSeq === docSeq;
     const box = modal("create.titleOcr", `
       <div class="row">
         <div><label>${escapeHtml(t("ribbon.convert.ocrLang"))}</label><select id="crLang">${langOptions($("cvLang").value)}</select></div>
@@ -601,6 +604,7 @@
     wireRange(box);
     box.querySelector("#crCancel").addEventListener("click", closeModal);
     box.querySelector("#crOk").addEventListener("click", async () => {
+      if (!current()) { closeModal(); return; }
       const r = readRange(box);
       if (r.error) { box.querySelector("#crErr").textContent = r.error; return; }
       const opts = {
@@ -611,14 +615,14 @@
       };
       $("cvLang").value = opts.lang;
       closeModal();
-      const out = await pickSavePdf(baseName(state.path) + "_ocr");
-      if (!out) return;
+      const out = await pickSavePdf(baseName(docPath) + "_ocr");
+      if (!out || !current()) return;
       try {
-        const rep = await run(t("conv.ocrRunning"), () => invoke("ocr_run_ex", { input: state.path, opts, output: out }));
-        if (!rep) return;
+        const rep = await run(t("conv.ocrRunning"), () => invoke("ocr_run_ex", { input: docPath, opts, output: out }));
+        if (!rep || !current()) return;
         await openResult(out, t("create.ocrDone", { w: rep.words, n: rep.pagesOcred, s: rep.pagesSkipped, file: shortName(out) }));
       } catch (e) {
-        say(t("conv.errOcr", { e: errText(e) }));
+        if (current()) say(t("conv.errOcr", { e: errText(e) }));
       }
     });
   }
