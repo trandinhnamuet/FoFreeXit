@@ -165,6 +165,9 @@ pub fn split_by_bookmarks(
     // không giải mã, nên đọc outline của tệp có mật khẩu chủ sở hữu trả về
     // tiêu đề là BẢN MÃ — tên tệp phần tách thành ký tự rác và /Dest giải sai
     // → trang rơi nhầm phần. Thà báo lỗi rõ còn hơn tách sai âm thầm.
+    // (Có thể nới sang `load_doc_readable` vì `build_document` nay đã áp lại
+    // mã hoá cho từng phần — cần sửa luôn robust_malformed::
+    // split_by_bookmarks_refuses_encrypted_document, đang khẳng định từ chối.)
     let doc = crate::bookmarks::load_doc(input)?;
     let count = doc.get_pages().len() as u32;
     let tree = read_outline_doc(&doc);
@@ -251,7 +254,15 @@ pub fn plan_split_by_size(input: &Path, max_bytes: u64) -> Result<Vec<(u16, u16)
     if max_bytes == 0 {
         return Err(EngineError::Pdfium("dung lượng tối đa phải > 0".into()));
     }
-    let doc = crate::pdfobj::load(input)?;
+    // Chỉ ƯỚC LƯỢNG kích thước object (không đọc chuỗi). load_readable để tệp
+    // AES-256 chỉ-mật-khẩu-chủ được giải thật; tệp có mật khẩu MỞ (người dùng
+    // đã nhập mật khẩu ở `password` của lệnh gọi) vẫn ước lượng được trên cấu
+    // trúc như trước, vì kích thước bản mã ≈ bản rõ và phép đo thật ở
+    // `refine_by_measured_size` đi qua PDFium với mật khẩu.
+    let doc = match crate::pdfobj::load_readable(input) {
+        Ok(d) => d,
+        Err(_) => crate::pdfobj::load(input)?,
+    };
     let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
     const OVERHEAD: u64 = 2048;
     let mut ranges = Vec::new();

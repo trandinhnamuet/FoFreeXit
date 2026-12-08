@@ -427,18 +427,28 @@ pub fn ocr_document(
             .get(*page_index)
             .map_err(|e| EngineError::Pdfium(format!("trang {page_index}: {e}")))?;
         page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+        // Toạ độ từ OCR là toạ độ HIỂN THỊ (gốc dưới-trái của trang đã xoay/cắt CropBox); text object
+        // của PDFium nằm trong user-space chưa xoay, gốc theo MediaBox. Không quy đổi thì lớp chữ ẩn
+        // trôi khỏi chữ thật (và nằm ngang trên trang /Rotate 90/270) → tìm kiếm/bôi đen sai chỗ.
+        let map = crate::compare::DisplayMap::of(&page);
+        let page_rot = map.rotation() as f32;
         for w in words {
-            let rotated = w.angle.abs() >= 0.05;
+            let angle = w.angle + page_rot;
+            let a360 = angle.rem_euclid(360.0);
+            let rotated = a360.min(360.0 - a360) >= 0.05;
             let size = w.height.clamp(4.0, 96.0);
-            let (x, y) = if rotated { (0.0, 0.0) } else { (w.rect.left, w.rect.bottom) };
+            // Gốc baseline-trái của từ (hiển thị) → user-space.
+            let disp_origin = if w.angle.abs() >= 0.05 { w.origin } else { (w.rect.left, w.rect.bottom) };
+            let (ux, uy) = map.inv_point(disp_origin.0, disp_origin.1);
+            let (x, y) = if rotated { (0.0, 0.0) } else { (ux, uy) };
             let mut obj = page
                 .objects_mut()
                 .create_text_object(PdfPoints::new(x), PdfPoints::new(y), w.text.clone(), token, PdfPoints::new(size))
                 .map_err(err)?;
             if rotated {
                 // Quay theo dòng scan rồi dời tới gốc baseline của từ.
-                let (c, s) = (w.angle.to_radians().cos(), w.angle.to_radians().sin());
-                obj.apply_matrix(PdfMatrix::new(c, s, -s, c, w.origin.0, w.origin.1)).map_err(err)?;
+                let (c, s) = (angle.to_radians().cos(), angle.to_radians().sin());
+                obj.apply_matrix(PdfMatrix::new(c, s, -s, c, ux, uy)).map_err(err)?;
             }
             if let Some(t) = obj.as_text_object_mut() {
                 t.set_render_mode(PdfPageTextRenderMode::Invisible).map_err(err)?;

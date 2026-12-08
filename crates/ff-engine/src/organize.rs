@@ -126,6 +126,11 @@ pub(crate) fn build_document_ex(
         )));
     }
 
+    // Lớp bảo vệ cần áp lại cho tệp ra (xem `seal_source`). Kiểm TRƯỚC khi dựng
+    // để tổ hợp bị từ chối không tốn công. `carry == false` chỉ là bản đo dung
+    // lượng (tệp tạm vứt đi) nên bỏ qua.
+    let seal_src = if carry { seal_source(main_input, plan)? } else { None };
+
     // Mở mỗi file nguồn đúng 1 lần, dùng lại cho mọi khe trỏ tới nó.
     let mut cache: HashMap<PathBuf, PdfDocument> = HashMap::new();
     for entry in plan {
@@ -220,10 +225,68 @@ pub(crate) fn build_document_ex(
     if let Err(e) = carry_over_structure(main_input, plan, &tmp) {
         eprintln!("organize: không giữ được bookmark/form: {e}");
     }
+    // Áp lại mã hoá của nguồn lên tệp tạm TRƯỚC khi đổi tên: lúc này `main_input`
+    // (có thể chính là `output`) vẫn còn nguyên bản gốc làm khuôn. Lỗi → xoá tệp
+    // tạm và báo lỗi, không bao giờ để lọt bản đã tháo bảo vệ.
+    if let Some(src) = &seal_src {
+        if let Err(e) = crate::qpdf::copy_encryption(src, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(EngineError::Pdfium(format!(
+                "không áp lại được lớp bảo vệ (mã hoá) của tài liệu gốc nên đã huỷ tệp kết quả \
+                 — nếu muốn bản không bảo vệ, hãy Bảo vệ ▸ Gỡ mật khẩu trước. Chi tiết: {e}"
+            )));
+        }
+    }
     std::fs::rename(&tmp, output).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         EngineError::Io(e)
     })
+}
+
+/// Tệp nguồn nào làm "khuôn" mã hoá cho tệp ra (`None` = tệp ra không mã hoá).
+///
+/// PDFium dựng tài liệu MỚI nên tệp ra luôn KHÔNG mã hoá — với tài liệu chỉ có
+/// mật khẩu chủ (giới hạn quyền sao chép/sửa/in) tức là tự ý tháo bảo vệ. Chính
+/// sách:
+///
+/// * mọi nguồn dùng trong plan đều chỉ-mật-khẩu-chủ VÀ cùng một lớp bảo vệ
+///   (cùng thuật toán + cờ quyền /P) → áp lại lớp bảo vệ của nguồn ĐẦU TIÊN
+///   (qpdf `--copy-encryption`, giữ cả mật khẩu chủ);
+/// * trộn nguồn bảo vệ với nguồn thường, hoặc bảo vệ khác nhau → TỪ CHỐI: áp
+///   lớp bảo vệ của một tệp lên trang của tệp kia hoặc nới/siết quyền ngoài ý
+///   muốn đều là cách tháo bảo vệ âm thầm;
+/// * nguồn có mật khẩu MỞ (người dùng đã nhập mật khẩu): không có mật khẩu
+///   rỗng để áp lại → coi như thường, tệp ra không mã hoá — y như trước đây
+///   (người dùng chủ động mở khoá tài liệu của chính mình).
+fn seal_source(main_input: &Path, plan: &[PagePlanEntry]) -> Result<Option<PathBuf>, EngineError> {
+    use crate::qpdf::{source_protection, SourceProtection};
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for e in plan {
+        if let PageSource::Existing { source, .. } = &e.page {
+            let p = source.clone().unwrap_or_else(|| main_input.to_path_buf());
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    let prots: Vec<SourceProtection> = paths.iter().map(|p| source_protection(p)).collect();
+    let owner: Vec<&String> = prots
+        .iter()
+        .filter_map(|p| if let SourceProtection::OwnerOnly(s) = p { Some(s) } else { None })
+        .collect();
+    if owner.is_empty() {
+        return Ok(None);
+    }
+    if owner.len() == prots.len() && owner.iter().all(|s| *s == owner[0]) {
+        let first = prots.iter().position(|p| matches!(p, SourceProtection::OwnerOnly(_))).unwrap_or(0);
+        return Ok(Some(paths[first].clone()));
+    }
+    Err(EngineError::Pdfium(
+        "các tệp nguồn có lớp mã hoá/bảo vệ KHÁC nhau (hoặc trộn tệp bảo vệ với tệp thường) — \
+         kết quả sẽ làm mất hoặc đổi lớp bảo vệ của một số tệp. Hãy Bảo vệ ▸ Gỡ mật khẩu \
+         từng tệp cần thiết rồi thử lại (ENCRYPTED)"
+            .into(),
+    ))
 }
 
 /// Cache tài liệu nguồn đã đọc bằng lopdf (khoá: đường dẫn + cỡ + giờ sửa) —
@@ -240,7 +303,9 @@ fn load_source_cached(path: &Path) -> Option<std::sync::Arc<lopdf::Document>> {
             return Some(d.clone());
         }
     }
-    let doc = crate::pdfobj::load(path).ok().filter(|d| !d.is_encrypted())?;
+    // load_readable: tệp chỉ-mật-khẩu-chủ AES-256 (lopdf không tự giải) vẫn đọc
+    // được bookmark/form qua qpdf; tệp có mật khẩu MỞ vẫn bị bỏ qua như trước.
+    let doc = crate::pdfobj::load_readable(path).ok().filter(|d| !d.is_encrypted())?;
     let doc = Arc::new(doc);
     if let Ok(mut c) = CACHE.lock() {
         c.retain(|(k, _)| k.0 != key.0);

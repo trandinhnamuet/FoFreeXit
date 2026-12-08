@@ -621,6 +621,7 @@ select.zoom { height: 28px; width: 96px; padding: 2px 6px; text-align: center; f
 .sig-table th { color: var(--muted); font-weight: 600; }
 .sig-ok { color: var(--success); font-weight: 600; }
 .sig-bad { color: var(--danger); font-weight: 600; }
+.sig-warn { color: var(--warn); font-weight: 600; }
 
 /* Đánh dấu redact: khối mờ đen viền đỏ, bấm để bỏ */
 .redact-mark {
@@ -1725,6 +1726,7 @@ body.fs-placing .page-slot, body.sx-drawing .page-slot { cursor: crosshair; }
 .sx-vsum { font-weight: 600; margin: 0 0 10px; }
 .sx-vsum.ok { color: var(--success); }
 .sx-vsum.bad { color: var(--danger); }
+.sx-vsum.warn { color: var(--warn); }
 .sx-sig { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; margin-bottom: 8px; }
 .sx-sig summary { cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .sx-sig summary svg.ic { width: 18px; height: 18px; }

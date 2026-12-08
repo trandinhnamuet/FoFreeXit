@@ -75,6 +75,7 @@ pub use organize::{
 pub use qpdf::{
     copy_encryption, decrypt_remove_password, decrypt_to_memory, encrypt_with_password,
     encrypt_with_password_perms, ensure_openable, find_qpdf, optimize_save, repair, Permissions,
+    cleanup_repaired_temp, ensure_openable_guarded, OpenableFile,
 };
 pub use convert::{
     export_docx, export_docx_pages, export_images, export_text, find_soffice, office_to_pdf,

@@ -4705,7 +4705,9 @@ async function verifySignaturesAction(pathOverride) {
   const rows = checks.length
     ? checks
         .map((c, i) => {
-          const badge = c.valid
+          const badge = c.valid && !c.identityTrusted
+            ? `<span class="sig-warn"><i data-icon="info"></i> ${t("sig.intactUnverified")}</span>`
+            : c.valid
             ? `<span class="sig-ok"><i data-icon="shield-check"></i> ${t("sig.valid")}</span>`
             : `<span class="sig-bad"><i data-icon="win-close"></i> ${t("sig.invalid")}</span>`;
           const detail = [];

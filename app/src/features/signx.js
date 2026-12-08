@@ -1036,11 +1036,20 @@
     });
   }
 
+  // Thời gian ký: chỉ dấu thời gian RFC 3161 đã kiểm mới là "đã xác minh"; còn lại
+  // là do người ký tự khai nên phải ghi rõ, không để trông như bằng chứng.
+  function sigTimeLabel(c) {
+    if (!c.signTime) return "";
+    return c.timeVerified ? c.signTime : `${c.signTime} ${t("sx.vTimeClaimed")}`;
+  }
   // Bảng xác thực chữ ký (Signature Panel / Validation Status).
   function sigStatus(c) {
     if (!c.intact) return { cls: "bad", icon: "win-close", text: t("sx.vInvalid") };
-    if (c.coversDocument) return { cls: c.certSelfSigned ? "warn" : "ok", icon: "shield-check", text: t("sx.vValid") };
-    if (c.laterChangesAreSignatures) return { cls: c.certSelfSigned ? "warn" : "ok", icon: "shield-check", text: t("sx.vValidLaterSigs") };
+    // "Hợp lệ" xanh CHỈ khi danh tính người ký được xác minh (chuỗi tới gốc tin
+    // cậy). Chỉ toàn vẹn toán học (tự ký / gốc lạ) → vàng + lời nói đúng sự thật.
+    const trusted = !!c.identityTrusted;
+    if (c.coversDocument) return { cls: trusted ? "ok" : "warn", icon: "shield-check", text: t(trusted ? "sx.vValid" : "sx.vIntactUnverified") };
+    if (c.laterChangesAreSignatures) return { cls: trusted ? "ok" : "warn", icon: "shield-check", text: t(trusted ? "sx.vValidLaterSigs" : "sx.vIntactUnverified") };
     return { cls: "warn", icon: "info", text: t("sx.vModified") };
   }
   async function verifyPanel(pathOverride) {
@@ -1060,13 +1069,14 @@
       if (!c.cryptoValid) notes.push(t("sx.vNoteCrypto"));
       if (!c.digestMatches) notes.push(t("sx.vNoteDigest"));
       notes.push(c.certSelfSigned ? t("sx.vNoteSelfSigned") : t("sx.vNoteChain"));
-      if (!c.certValidAtSigning) notes.push(t("sx.vNoteCertTime"));
+      if (!c.certValidAtSigning) notes.push(t(c.timeVerified ? "sx.vNoteCertTime" : "sx.vNoteCertTimeUnverified"));
+      if (c.problem) notes.push(t("sx.vNoteProblem", { p: c.problem }));
       return `<details class="sx-sig ${st.cls}"${checks.length === 1 ? " open" : ""}>
-        <summary><i data-icon="${st.icon}"></i><b>${esc(t("sx.vRev", { n: c.revision }))}</b> ${esc(t("sx.vBy", { name: c.signer || t("sx.vUnknown") }))}<span class="sx-sigtime">${esc(c.signTime)}</span></summary>
+        <summary><i data-icon="${st.icon}"></i><b>${esc(t("sx.vRev", { n: c.revision }))}</b> ${esc(t("sx.vBy", { name: c.signer || t("sx.vUnknown") }))}<span class="sx-sigtime">${esc(sigTimeLabel(c))}</span></summary>
         <p class="sx-sigstat">${esc(st.text)}</p>
         <ul class="sx-notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
         <table class="kv">
-          ${kv("sx.vSigner", c.name || c.signer || t("sx.vUnknown"))}${kv("sx.vTime", c.signTime)}${kv("sx.vReason", c.reason)}${kv("sx.vLocation", c.location)}${kv("sx.vContact", c.contactInfo)}
+          ${kv("sx.vSigner", c.name || c.signer || t("sx.vUnknown"))}${kv("sx.vTime", sigTimeLabel(c))}${kv("sx.vReason", c.reason)}${kv("sx.vLocation", c.location)}${kv("sx.vContact", c.contactInfo)}
           ${kv("sx.vFilter", c.subFilter)}
           ${kv("sx.vSubject", c.certSubject)}${kv("sx.vIssuer", c.certIssuer)}${kv("sx.vSerial", c.certSerial)}
           ${kv("sx.vValidity", c.certNotBefore && `${c.certNotBefore} → ${c.certNotAfter}`)}
@@ -1075,8 +1085,9 @@
       </details>`;
     }).join("");
     const allOk = checks.length && checks.every((c) => c.intact && (c.coversDocument || c.laterChangesAreSignatures));
+    const allTrusted = allOk && checks.every((c) => c.identityTrusted);
     const box = openModal(esc(t("sx.verifyTitle")), `
-      <p class="sx-vsum ${checks.length ? (allOk ? "ok" : "bad") : ""}">${esc(checks.length ? (allOk ? t("sx.vAllValid", { n: checks.length }) : t("sx.vSomeInvalid")) : t("sx.vNone"))}</p>
+      <p class="sx-vsum ${checks.length ? (allOk ? (allTrusted ? "ok" : "warn") : "bad") : ""}">${esc(checks.length ? (allOk ? t(allTrusted ? "sx.vAllValid" : "sx.vAllIntactUnverified", { n: checks.length }) : t("sx.vSomeInvalid")) : t("sx.vNone"))}</p>
       ${rows}
       <div class="foot"><button id="sxVClose" class="primary">${esc(t("common.close"))}</button></div>
     `);
@@ -1095,7 +1106,8 @@
       state.sigCount = checks.length;
       if (!checks.length) return;
       const ok = checks.every((c) => c.intact && (c.coversDocument || c.laterChangesAreSignatures));
-      status(ok ? t("sx.barValid", { n: checks.length }) : t("sx.barInvalid", { n: checks.length }));
+      const trusted = ok && checks.every((c) => c.identityTrusted);
+      status(ok ? t(trusted ? "sx.barValid" : "sx.barIntactUnverified", { n: checks.length }) : t("sx.barInvalid", { n: checks.length }));
     } catch (_) {}
   }
 

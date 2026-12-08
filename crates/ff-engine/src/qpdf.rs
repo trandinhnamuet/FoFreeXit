@@ -266,18 +266,135 @@ pub fn decrypt_remove_password(
     run_qpdf(&[&pw, "--decrypt", &i, &o])
 }
 
-/// Mở `input` bằng PDFium an toàn cho cả file hỏng và file mã hoá:
-/// 1. Nếu mở thẳng được (đúng password nếu có) → dùng luôn.
-/// 2. Nếu PDFium báo lỗi format (không phải do password) → thử `repair()` rồi mở lại.
-/// Trả về đường dẫn THỰC SỰ nên dùng để mở tiếp (có thể là `input` hoặc 1 file tạm đã repair).
-pub fn ensure_openable(
+/// Mức bảo vệ của một tệp NGUỒN, xét như qpdf thấy (mở bằng mật khẩu rỗng).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SourceProtection {
+    /// Không mã hoá (hoặc qpdf không đọc nổi — coi như thường, y như trước).
+    Plain,
+    /// CHỈ có mật khẩu chủ: mở xem không cần mật khẩu. Chuỗi = danh tính lớp
+    /// bảo vệ (thuật toán + cờ quyền /P) để so sánh giữa các tệp.
+    OwnerOnly(String),
+    /// Có mật khẩu MỞ tài liệu: không có mật khẩu rỗng để áp lại mã hoá.
+    UserLocked,
+}
+
+/// Phân loại bảo vệ của `path` bằng `qpdf --show-encryption`. Có đệm nhỏ theo
+/// (đường dẫn, cỡ, giờ sửa) — tách 1000 trang ra 1000 tệp không gọi qpdf 1000
+/// lần cho cùng một nguồn.
+pub(crate) fn source_protection(path: &Path) -> SourceProtection {
+    use std::sync::Mutex;
+    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: Mutex<Vec<(Key, SourceProtection)>> = Mutex::new(Vec::new());
+    let key: Option<Key> =
+        std::fs::metadata(path).ok().map(|m| (path.to_path_buf(), m.len(), m.modified().ok()));
+    if let Some(k) = &key {
+        if let Ok(c) = CACHE.lock() {
+            if let Some((_, v)) = c.iter().find(|(ck, _)| ck == k) {
+                return v.clone();
+            }
+        }
+    }
+    let r = (|| {
+        let qpdf = find_qpdf().ok()?;
+        let out = Command::new(qpdf).args(["--show-encryption", &path_arg(path)]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        if text.contains("File is not encrypted") {
+            return Some(SourceProtection::Plain);
+        }
+        if text.contains("Incorrect password") {
+            return Some(SourceProtection::UserLocked);
+        }
+        let sig: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("R =") || l.starts_with("P =") || l.contains("encryption method"))
+            .collect();
+        if sig.is_empty() {
+            None
+        } else {
+            Some(SourceProtection::OwnerOnly(sig.join(" | ")))
+        }
+    })()
+    .unwrap_or(SourceProtection::Plain);
+    if let (Some(k), Ok(mut c)) = (key, CACHE.lock()) {
+        c.retain(|(ck, _)| ck.0 != k.0);
+        c.insert(0, (k, r.clone()));
+        c.truncate(8);
+    }
+    r
+}
+
+/// Tệp tạm đã repair do tiến trình NÀY tạo qua [`ensure_openable`] — để dọn
+/// khi thoát ([`cleanup_repaired_temp`]). Giao diện mở tiếp tệp theo đường dẫn
+/// này suốt phiên nên KHÔNG thể xoá ngay khi hàm trả về.
+static REPAIRED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Bản repair bỏ lại quá lâu (tiến trình đã chết/thoát không dọn) bị xoá khi
+/// có lần repair mới. Rộng rãi để không đụng tài liệu của cửa sổ khác còn mở.
+const REPAIRED_STALE: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
+
+fn sweep_stale_repaired() {
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let now = std::time::SystemTime::now();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("ff_repaired_") && name.ends_with(".pdf")) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d > REPAIRED_STALE)
+            .unwrap_or(false);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Xoá mọi tệp `ff_repaired_*` do tiến trình này tạo (gọi khi thoát app / đóng
+/// hết tài liệu). Trả số tệp đã xoá.
+pub fn cleanup_repaired_temp() -> usize {
+    let list = std::mem::take(&mut *REPAIRED.lock().unwrap_or_else(|e| e.into_inner()));
+    list.iter().filter(|p| std::fs::remove_file(p).is_ok()).count()
+}
+
+/// Kết quả của [`ensure_openable_guarded`]: đường dẫn nên mở tiếp; nếu là bản
+/// repair tạm thì tệp bị XOÁ khi giá trị này bị huỷ (RAII).
+pub struct OpenableFile {
+    path: PathBuf,
+    temp: bool,
+}
+
+impl OpenableFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Có phải bản repair tạm (khác tệp gốc) không.
+    pub fn is_repaired(&self) -> bool {
+        self.temp
+    }
+}
+
+impl Drop for OpenableFile {
+    fn drop(&mut self) {
+        if self.temp {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn repair_for_open(
     pdfium: &pdfium_render::prelude::Pdfium,
     input: &Path,
     password: Option<&str>,
+    unique: bool,
 ) -> Result<PathBuf, EngineError> {
-    if pdfium.load_pdf_from_file(input, password).is_ok() {
-        return Ok(input.to_path_buf());
-    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(sweep_stale_repaired);
     // Kèm băm đường dẫn đầy đủ: 2 tệp trùng tên ở 2 thư mục (hoặc 2 cửa sổ app)
     // không ghi đè bản sửa của nhau.
     let tag = {
@@ -286,14 +403,69 @@ pub fn ensure_openable(
         input.hash(&mut h);
         h.finish() as u32
     };
+    // `unique`: tên riêng cho từng lần gọi, để xoá bản của lần này không đụng
+    // bản mà luồng khác (giao diện) đang dùng cho CÙNG tệp gốc.
+    let extra = if unique {
+        format!("_{}_{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    } else {
+        String::new()
+    };
     let repaired = std::env::temp_dir().join(format!(
-        "ff_repaired_{}_{tag:08x}.pdf",
+        "ff_repaired_{}_{tag:08x}{extra}.pdf",
         // file_stem (không phải file_name) để khỏi thành "x.pdf.pdf".
         input.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     ));
-    repair(input, &repaired)?;
-    pdfium
-        .load_pdf_from_file(&repaired, password)
-        .map_err(|e| EngineError::Pdfium(format!("vẫn không mở được sau khi repair: {e}")))?;
+    let r = repair(input, &repaired).and_then(|_| {
+        pdfium
+            .load_pdf_from_file(&repaired, password)
+            .map(|_| ())
+            .map_err(|e| EngineError::Pdfium(format!("vẫn không mở được sau khi repair: {e}")))
+    });
+    if let Err(e) = r {
+        // Repair xong nhưng vẫn không mở được (hoặc repair lỗi giữa chừng) →
+        // không để lại tệp dở.
+        let _ = std::fs::remove_file(&repaired);
+        return Err(e);
+    }
     Ok(repaired)
+}
+
+/// Mở `input` bằng PDFium an toàn cho cả file hỏng và file mã hoá:
+/// 1. Nếu mở thẳng được (đúng password nếu có) → dùng luôn.
+/// 2. Nếu PDFium báo lỗi format (không phải do password) → thử `repair()` rồi mở lại.
+/// Trả về đường dẫn THỰC SỰ nên dùng để mở tiếp (có thể là `input` hoặc 1 file tạm đã repair).
+///
+/// Bản repair tạm phải sống đến hết phiên (giao diện mở tiếp theo đường dẫn
+/// đó) nên không xoá được ở đây: nó được ghi nhận để [`cleanup_repaired_temp`]
+/// dọn khi thoát, và bản bỏ lại từ phiên cũ (>3 ngày) tự bị quét. Luồng chỉ
+/// dùng tạm nên dùng [`ensure_openable_guarded`] (tự xoá khi hết dùng).
+pub fn ensure_openable(
+    pdfium: &pdfium_render::prelude::Pdfium,
+    input: &Path,
+    password: Option<&str>,
+) -> Result<PathBuf, EngineError> {
+    if pdfium.load_pdf_from_file(input, password).is_ok() {
+        return Ok(input.to_path_buf());
+    }
+    let repaired = repair_for_open(pdfium, input, password, false)?;
+    if let Ok(mut l) = REPAIRED.lock() {
+        if !l.contains(&repaired) {
+            l.push(repaired.clone());
+        }
+    }
+    Ok(repaired)
+}
+
+/// Như [`ensure_openable`] nhưng bản repair tạm (nếu có) bị xoá khi giá trị
+/// trả về bị huỷ — dùng cho luồng xử lý một lần (batch).
+pub fn ensure_openable_guarded(
+    pdfium: &pdfium_render::prelude::Pdfium,
+    input: &Path,
+    password: Option<&str>,
+) -> Result<OpenableFile, EngineError> {
+    if pdfium.load_pdf_from_file(input, password).is_ok() {
+        return Ok(OpenableFile { path: input.to_path_buf(), temp: false });
+    }
+    let repaired = repair_for_open(pdfium, input, password, true)?;
+    Ok(OpenableFile { path: repaired, temp: true })
 }

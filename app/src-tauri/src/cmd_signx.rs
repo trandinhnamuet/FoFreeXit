@@ -244,6 +244,17 @@ pub struct SigCheckDto {
     cert_key_bits: usize,
     cert_valid_at_signing: bool,
     chain_len: usize,
+    // Độ tin cậy (tách khỏi "toàn vẹn toán học"): UI phải gắn nhãn theo các trường này.
+    digest_alg: String,
+    time_source: String,
+    time_verified: bool,
+    timestamp_status: String,
+    timestamp_tsa: String,
+    timestamp_tsa_trusted: bool,
+    chain_status: String,
+    identity_trusted: bool,
+    cert_valid_now: bool,
+    problem: String,
 }
 
 /// Xác thực chi tiết mọi chữ ký.
@@ -277,6 +288,16 @@ pub async fn signx_verify(input: String) -> Result<Vec<SigCheckDto>, String> {
                 cert_key_bits: c.cert.key_bits,
                 cert_valid_at_signing: c.cert_valid_at_signing,
                 chain_len: c.chain_len,
+                digest_alg: c.digest_alg,
+                time_source: c.time_source,
+                time_verified: c.time_verified,
+                timestamp_status: c.timestamp_status,
+                timestamp_tsa: c.timestamp_tsa,
+                timestamp_tsa_trusted: c.timestamp_tsa_trusted,
+                chain_status: c.chain_status,
+                identity_trusted: c.identity_trusted,
+                cert_valid_now: c.cert_valid_now,
+                problem: c.problem,
             })
             .collect())
     })

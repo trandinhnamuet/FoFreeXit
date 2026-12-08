@@ -150,6 +150,32 @@ fn clean_font_name(name: &str) -> String {
 
 fn page_glyphs(page: &PdfPage) -> Vec<Glyph> {
     let Ok(text) = page.text() else { return Vec::new() };
+    // PDFium trả hộp ký tự ở user-space (chưa xoay, gốc theo MediaBox). Mọi bộ xuất ở đây (HTML định
+    // vị, XLSX, PPTX, RTF…) dựng dòng/cột và đặt chữ theo toạ độ HIỂN THỊ của trang (`page.width()`
+    // là bề rộng đã xoay) → quy đổi về hệ hiển thị, nếu không trang /Rotate 90/270 hoặc có
+    // CropBox/MediaBox lệch gốc bị đặt chữ sai chỗ (chồng lên nhau ở mép trang).
+    let mut map = crate::compare::DisplayMap::of(page);
+    // Chữ nằm NGANG (trái→phải) trong hệ hiển thị? (góc ký tự user-space, ngược chiều kim đồng hồ, trừ góc xoay trang). Trang quét ngang:
+    // nội dung vẽ nghiêng 90° + /Rotate 90 → chữ hiện ngang, phải quy đổi để dựng dòng. Trang
+    // người dùng xoay bằng Organize (nội dung vẫn thẳng, chữ hiện nghiêng): quy đổi sẽ xé mỗi ký tự
+    // thành 1 dòng riêng → giữ trục user-space, chỉ trừ gốc CropBox/MediaBox.
+    {
+        let rot = map.rotation() as f32;
+        let (mut horiz, mut total) = (0usize, 0usize);
+        for ch in text.chars().iter().take(400) {
+            if let Ok(a) = ch.angle_degrees() {
+                total += 1;
+                // cos > 0 = chữ chạy trái→phải trong hiển thị (úp ngược 180° thì dòng bị đọc ngược).
+                // `angle_degrees` của PDFium đo THUẬN chiều kim đồng hồ (chữ chạy lên → 270).
+                if (-a - rot).to_radians().cos() > 0.7 {
+                    horiz += 1;
+                }
+            }
+        }
+        if total > 0 && horiz * 2 < total {
+            map = map.without_rotation();
+        }
+    }
     let mut out = Vec::new();
     for ch in text.chars().iter() {
         let Some(s) = ch.unicode_string() else { continue };
@@ -157,12 +183,21 @@ fn page_glyphs(page: &PdfPage) -> Vec<Glyph> {
             continue; // khoảng trắng suy ra từ hình học
         }
         let Ok(b) = ch.loose_bounds().or_else(|_| ch.tight_bounds()) else { continue };
-        let (left, right, bottom, top) = (b.left().value, b.right().value, b.bottom().value, b.top().value);
+        let r = map.rect(crate::text::Rect {
+            left: b.left().value,
+            bottom: b.bottom().value,
+            right: b.right().value,
+            top: b.top().value,
+        });
+        let (left, right, bottom, top) = (r.left, r.right, r.bottom, r.top);
         let mut size = ch.scaled_font_size().value;
         if !(1.0..=500.0).contains(&size) {
             size = (top - bottom).max(4.0);
         }
-        let baseline = ch.origin_y().map(|v| v.value).unwrap_or(bottom);
+        let baseline = match ch.origin() {
+            Ok((ox, oy)) => map.point(ox.value, oy.value).1,
+            Err(_) => bottom,
+        };
         let raw_font = ch.font_name();
         let weight_bold = matches!(
             ch.font_weight(),

@@ -742,13 +742,27 @@ fn wrap_text_line(line: &str, width_of: &dyn Fn(&str) -> f32, max_w: f32) -> Vec
             out.push(cur.trim_end().to_string());
         }
         // Token dài hơn cả dòng → cắt theo ký tự.
+        // Đo TĂNG DẦN (cộng bề rộng từng ký tự) thay vì đo lại cả `piece` sau mỗi ký tự: dòng 1 triệu
+        // ký tự không dấu cách (JSON/log nén) trước đây là O(n·bề rộng dòng) — hàng chục giây.
+        // Cộng theo cùng thứ tự nên cho đúng kết quả của `width_of(piece.trim_end())`.
         let mut piece = String::new();
+        let (mut n, mut w_all, mut w_trim) = (0usize, 0.0f32, 0.0f32);
+        let mut buf = [0u8; 4];
         for ch in t.chars() {
+            let cw = width_of(ch.encode_utf8(&mut buf));
             piece.push(ch);
-            if width_of(piece.trim_end()) > max_w && piece.chars().count() > 1 {
+            n += 1;
+            w_all += cw;
+            if !ch.is_whitespace() {
+                w_trim = w_all;
+            }
+            if w_trim > max_w && n > 1 {
                 piece.pop();
                 out.push(piece.trim_end().to_string());
                 piece = ch.to_string();
+                n = 1;
+                w_all = cw;
+                w_trim = if ch.is_whitespace() { 0.0 } else { cw };
             }
         }
         cur = piece;

@@ -11,7 +11,7 @@ use lopdf::{Dictionary, Document as LoDoc, Object as LoObj, ObjectId, StringForm
 use pdfium_render::prelude::*;
 
 use crate::annot::{apply_annotations, embed_type0_font, encode_cid, find_font_bytes, AnnotKind, AnnotSpec};
-use crate::compare::{Change, ChangeKind, CompareResult};
+use crate::compare::{Change, ChangeKind, CompareResult, DisplayMap};
 use crate::text::Rect;
 use crate::EngineError;
 
@@ -488,6 +488,12 @@ pub fn export_compare_report(
     // Nội dung popup của markup (PDFium pass không ghi Contents) theo trang, đúng thứ tự tạo.
     let mut markup_meta: BTreeMap<u16, Vec<(String, String, [u8; 3])>> = BTreeMap::new();
     let size_of = |p: u16| result.new_sizes.get(p as usize).copied().unwrap_or((612.0, 792.0));
+    // Hộp của `Change` ở toạ độ HIỂN THỊ (đã xoay/trừ CropBox); /Rect và QuadPoints của annotation nằm
+    // trong user-space → quy đổi ngược theo từng trang, nếu không chú thích rơi sai chỗ trên trang xoay
+    // hoặc có CropBox/MediaBox lệch gốc.
+    let maps: Vec<DisplayMap> =
+        pdfium.load_pdf_from_file(&result.new_path, None).map(|d| DisplayMap::all_of(&d)).unwrap_or_default();
+    let to_user = |p: u16, r: Rect| maps.get(p as usize).map(|m| m.inv_rect(r)).unwrap_or(r);
     for c in &result.changes {
         let Some(np) = c.new_page else { continue };
         let (pw, ph) = size_of(np);
@@ -499,8 +505,9 @@ pub fn export_compare_report(
                     continue;
                 }
                 let fill = if c.kind == ChangeKind::Inserted { [120, 220, 130, 255] } else { [255, 185, 70, 255] };
-                let mut s = AnnotSpec::markup(AnnotKind::Highlight, np, union_all(&c.new_rects), fill);
-                s.quads = c.new_rects.clone();
+                let quads: Vec<Rect> = c.new_rects.iter().map(|r| to_user(np, *r)).collect();
+                let mut s = AnnotSpec::markup(AnnotKind::Highlight, np, union_all(&quads), fill);
+                s.quads = quads;
                 specs.push(s);
                 markup_meta.entry(np).or_default().push((contents, l.kind(c.kind).to_string(), [fill[0], fill[1], fill[2]]));
             }
@@ -513,7 +520,7 @@ pub fn export_compare_report(
                         None => continue,
                     }
                 };
-                specs.push(AnnotSpec::markup(AnnotKind::Square, np, r, [rgb[0], rgb[1], rgb[2], 255]));
+                specs.push(AnnotSpec::markup(AnnotKind::Square, np, to_user(np, r), [rgb[0], rgb[1], rgb[2], 255]));
                 markup_meta.entry(np).or_default().push((contents, l.kind(c.kind).to_string(), rgb));
             }
             ChangeKind::Deleted | ChangeKind::PageDeleted => {
@@ -526,7 +533,7 @@ pub fn export_compare_report(
                 let mut s = AnnotSpec::markup(
                     AnnotKind::Note,
                     np,
-                    Rect { left: x, bottom: top - 18.0, right: x + 18.0, top },
+                    to_user(np, Rect { left: x, bottom: top - 18.0, right: x + 18.0, top }),
                     [rgb[0], rgb[1], rgb[2], 255],
                 );
                 s.contents = Some(contents);
@@ -644,13 +651,18 @@ pub fn export_compare_report(
             a.set("Rect", rect_arr(r));
             a.set("Border", LoObj::Array(vec![0.into(), 0.into(), 0.into()]));
             let th = size_of(*target).1;
+            // /XYZ cũng là toạ độ user-space: đổi điểm (mép trái, `top` hiển thị) về user-space.
+            let xyz = top.map(|t| match maps.get(*target as usize) {
+                Some(m) => m.inv_point(0.0, t.min(th)),
+                None => (0.0, t.min(th)),
+            });
             a.set(
                 "Dest",
                 LoObj::Array(vec![
                     LoObj::Reference(tid),
                     LoObj::Name(b"XYZ".to_vec()),
-                    LoObj::Null,
-                    top.map(|t| LoObj::Real(t.min(th))).unwrap_or(LoObj::Null),
+                    xyz.map(|p| LoObj::Real(p.0)).unwrap_or(LoObj::Null),
+                    xyz.map(|p| LoObj::Real(p.1)).unwrap_or(LoObj::Null),
                     LoObj::Null,
                 ]),
             );

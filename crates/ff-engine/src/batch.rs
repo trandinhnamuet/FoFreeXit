@@ -409,7 +409,9 @@ fn run_one(
     std::fs::create_dir_all(&work)?;
     let res = (|| {
         // Mở được bằng PDFium (tự sửa file hỏng qua qpdf nếu cần).
-        let mut cur = crate::ensure_openable(pdfium, file, None)?;
+        // `_guard` giữ bản repair tạm (nếu có) tới hết lượt xử lý tệp này rồi xoá.
+        let _guard = crate::ensure_openable_guarded(pdfium, file, None)?;
+        let mut cur = _guard.path().to_path_buf();
         for (si, step) in steps.iter().enumerate() {
             if cancel.load(Ordering::SeqCst) {
                 return Err(EngineError::Pdfium("đã huỷ".into()));

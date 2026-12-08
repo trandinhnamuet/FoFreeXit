@@ -373,7 +373,9 @@ pub fn sign_pdf(
 
 /// Liệt kê ô chữ ký (/FT /Sig) của tài liệu.
 pub fn list_signature_fields(input: &Path) -> Result<Vec<SigFieldInfo>, EngineError> {
-    let doc = crate::pdfobj::load(input)?;
+    // load_readable: tài liệu còn khoá chỉ cho ra tên ô dạng BẢN MÃ → từ chối;
+    // tài liệu chỉ có mật khẩu chủ (xem được tự nhiên) vẫn liệt kê bình thường.
+    let doc = crate::pdfobj::load_readable(input)?;
     let page_of = widget_pages(&doc);
     let mut out = Vec::new();
     for f in collect_sig_fields(&doc) {
@@ -585,8 +587,17 @@ pub fn sign_pdf_ex(
         }
     };
     let info = base_info(&base).ok_or_else(|| fail("không xác định được xref của tài liệu"))?;
-    if doc.trailer.get(b"Encrypt").is_ok() {
-        return Err(fail("tài liệu đang được mã hoá — hãy gỡ mật khẩu trước khi ký"));
+    // Mật khẩu MỞ tài liệu: `/Encrypt` còn trong trailer. Mật khẩu CHỦ (giới hạn
+    // quyền): lopdf mở bằng mật khẩu rỗng rồi GỠ `/Encrypt` khỏi trailer nên
+    // phải xét thêm `encryption_state`. Cả hai đều phải từ chối: bản cập nhật
+    // incremental ghi object mới (/Reason, /Name, ...) ở dạng RÕ vào một tệp
+    // vẫn mã hoá → người đọc giải chúng ra rác và tệp bị hỏng âm thầm; còn chữ
+    // ký thì không thể "bọc" mã hoá sau khi ký mà không phá chữ ký.
+    if doc.trailer.get(b"Encrypt").is_ok() || doc.encryption_state.is_some() {
+        return Err(fail(
+            "tài liệu đang được mã hoá (mật khẩu mở hoặc mật khẩu chủ/giới hạn quyền) — hãy \
+             Bảo vệ ▸ Gỡ mật khẩu trước khi ký",
+        ));
     }
     doc.version = doc.version.clone();
 
@@ -1198,10 +1209,42 @@ pub struct SignatureCheck {
     pub cert: CertDetails,
     /// Số chứng chỉ trong CMS (chuỗi).
     pub chain_len: usize,
-    /// Chứng chỉ còn hiệu lực tại thời điểm ký.
+    /// Chứng chỉ còn hiệu lực tại thời điểm ký — CHỈ khẳng định được khi có
+    /// dấu thời gian RFC 3161 đã kiểm (`time_source == "timestamp"`). Không có
+    /// thì đây là "còn hiệu lực TẠI THỜI ĐIỂM KIỂM TRA" (như Acrobat): thời
+    /// gian người ký tự khai (signingTime, /M) KHÔNG được dùng làm bằng chứng.
     pub cert_valid_at_signing: bool,
+    /// Chứng chỉ còn hiệu lực ngay lúc xác thực (đồng hồ máy này).
+    pub cert_valid_now: bool,
     /// Thứ tự revision (1 = chữ ký đầu tiên).
     pub revision: usize,
+    /// Tên thuật toán băm của signerInfo ("SHA-256", …; rỗng nếu không hỗ trợ).
+    pub digest_alg: String,
+    /// Nguồn của `sign_time`: "timestamp" (dấu thời gian RFC 3161 đã kiểm: mật
+    /// mã + imprint + EKU TSA), "signer-claimed" (do người ký tự khai — signingTime
+    /// hoặc /M — KHÔNG đáng tin), hoặc "none".
+    pub time_source: String,
+    /// `sign_time` đến từ dấu thời gian đã kiểm (= `time_source == "timestamp"`).
+    pub time_verified: bool,
+    /// "none" | "valid" | "invalid" (có token nhưng không kiểm được).
+    pub timestamp_status: String,
+    /// Tên TSA của dấu thời gian hợp lệ.
+    pub timestamp_tsa: String,
+    /// Chứng chỉ TSA có dẫn tới gốc tin cậy do người dùng cấp không.
+    pub timestamp_tsa_trusted: bool,
+    /// Kết quả dựng chuỗi chứng chỉ: "self-signed" | "unknown-root" |
+    /// "incomplete" | "invalid-chain" | "trusted" | "" (không đọc được CMS).
+    /// "trusted" CHỈ khi chuỗi dẫn tới gốc nằm trong `roots` do người gọi cung cấp
+    /// (`verify_signatures_with_roots`); mặc định không có gốc nào → không bao giờ
+    /// "trusted".
+    pub chain_status: String,
+    /// Danh tính người ký ĐÁNG TIN: toàn vẹn + chuỗi tới gốc tin cậy + chứng chỉ
+    /// còn hạn tại thời điểm tin cậy. `is_valid()` / `intact()` chỉ nói về TOÁN HỌC.
+    pub identity_trusted: bool,
+    /// Mã lỗi/cảnh báo máy đọc (không dịch): "contents_hole_mismatch",
+    /// "contents_not_hex", "byterange_invalid", "cms_unreadable",
+    /// "digest_alg_unsupported:<oid>", "signer_cert_unmatched", …
+    pub problem: String,
 }
 
 impl SignatureCheck {
@@ -1217,18 +1260,37 @@ impl SignatureCheck {
 
 /// Xác thực mọi chữ ký trong `input`.
 pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineError> {
+    verify_signatures_with_roots(input, &[])
+}
+
+/// Như `verify_signatures` nhưng có danh sách chứng chỉ gốc tin cậy (DER) do
+/// người dùng/ứng dụng cấp. Chữ ký có chuỗi dẫn tới một gốc trong danh sách (hoặc
+/// chính chứng chỉ người ký nằm trong danh sách — "ghim") mới được
+/// `identity_trusted`. Không có danh sách → không bao giờ tin danh tính.
+pub fn verify_signatures_with_roots(input: &Path, roots: &[Vec<u8>]) -> Result<Vec<SignatureCheck>, EngineError> {
     let bytes = std::fs::read(input)?;
+    let roots: Vec<x509_cert::Certificate> =
+        roots.iter().filter_map(|d| x509_cert::Certificate::from_der(d).ok()).collect();
     let mut out = Vec::new();
     let mut search_from = 0usize;
+    let mut candidates = 0usize;
     while let Some(br_pos) = find_from(&bytes, b"/ByteRange", search_from) {
         search_from = br_pos + 10;
-        let Some((nums, _arr_end)) = parse_int_array(&bytes, br_pos + b"/ByteRange".len()) else {
-            continue;
-        };
-        if nums.len() != 4 || nums.iter().any(|n| *n < 0) {
-            continue;
+        // Mỗi ứng viên tốn một lần quét cửa sổ ≤ 256 KB: kẻ gian rải hàng chục nghìn
+        // chuỗi "/ByteRange" sẽ làm xác thực chạy O(n²). Tài liệu thật không có
+        // hàng trăm chữ ký → quá ngưỡng thì dừng và báo rõ, không treo máy.
+        candidates += 1;
+        if candidates > 512 {
+            out.push(SignatureCheck {
+                revision: out.len() + 1,
+                problem: "too_many_byterange_candidates".into(),
+                time_source: "none".into(),
+                timestamp_status: "none".into(),
+                ..Default::default()
+            });
+            break;
         }
-        let (a0, a1, b0, b1) = (nums[0] as usize, nums[1] as usize, nums[2] as usize, nums[3] as usize);
+        let br_arr = parse_int_array(&bytes, br_pos + b"/ByteRange".len());
         // Chữ ký "quyền sử dụng" của Adobe Reader (/Perms /UR3, vd mẫu IRS W-9)
         // không phải chữ ký tài liệu — Acrobat/Foxit không liệt kê nó.
         if is_usage_rights_sig(&bytes, br_pos) {
@@ -1240,10 +1302,10 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
         if !sig_object_window(&bytes, br_pos, br_pos).windows(9).any(|w| w == b"/Contents") {
             continue;
         }
-        // Tệp bị GHI LẠI toàn bộ sau khi ký (không phải lưu tăng dần) → offset
-        // /ByteRange không còn khớp nội dung: chữ ký vẫn còn nhưng đã HỎNG — phải
-        // báo "không hợp lệ", không được lặng lẽ coi như tài liệu chưa ký.
-        let broken = |bytes: &[u8]| {
+        // Chữ ký HỎNG (offset /ByteRange không còn khớp, ByteRange méo/âm/chồng
+        // nhau…): vẫn phải xuất hiện trong báo cáo là "không hợp lệ" — không được
+        // lặng lẽ biến mất khiến tài liệu trông như chưa ký.
+        let broken = |bytes: &[u8], problem: &str| {
             let meta = sig_dict_meta(bytes, br_pos, br_pos);
             SignatureCheck {
                 signer: meta.get("Name").cloned().unwrap_or_default(),
@@ -1251,27 +1313,62 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
                 reason: meta.get("Reason").cloned().unwrap_or_default(),
                 location: meta.get("Location").cloned().unwrap_or_default(),
                 contact_info: meta.get("ContactInfo").cloned().unwrap_or_default(),
+                sub_filter: meta.get("SubFilter").cloned().unwrap_or_default(),
                 sign_time: meta.get("M").map(|m| pdf_date_display(m)).unwrap_or_default(),
+                time_source: if meta.contains_key("M") { "signer-claimed" } else { "none" }.into(),
+                timestamp_status: "none".into(),
+                problem: problem.into(),
                 ..Default::default()
             }
         };
+        let Some((nums, _arr_end)) = br_arr else {
+            let mut c = broken(&bytes, "byterange_invalid");
+            c.revision = out.len() + 1;
+            out.push(c);
+            continue;
+        };
+        // Chữ ký tài liệu có đúng 2 đoạn (4 số), không âm.
+        if nums.len() != 4 || nums.iter().any(|n| *n < 0) {
+            let mut c = broken(&bytes, "byterange_invalid");
+            c.revision = out.len() + 1;
+            out.push(c);
+            continue;
+        }
+        let (a0, a1, b0, b1) = (nums[0] as usize, nums[1] as usize, nums[2] as usize, nums[3] as usize);
         // ByteRange hợp lệ theo chuẩn: đoạn 1 PHẢI bắt đầu từ byte 0 (nếu không,
         // phần đầu file nằm ngoài vùng được ký mà vẫn hiển thị), hai đoạn không
         // chồng nhau và nằm gọn trong file. Sai → chữ ký hỏng.
         let in_file = a0.checked_add(a1).map(|e| e <= bytes.len()).unwrap_or(false)
             && b0.checked_add(b1).map(|e| e <= bytes.len()).unwrap_or(false);
         if a0 != 0 || a1 == 0 || b1 == 0 || a1 > b0 || !in_file {
-            let mut c = broken(&bytes);
+            let mut c = broken(&bytes, "byterange_invalid");
             c.revision = out.len() + 1;
             out.push(c);
             continue;
         }
-        // Khoảng loại ra [a1, b0) chính là hex Contents giữa '<' và '>'.
-        let hex = &bytes[a1..b0];
-        let hex = hex.strip_prefix(b"<").unwrap_or(hex);
-        let hex = hex.strip_suffix(b">").unwrap_or(hex);
+        // Khoảng loại ra [a1, b0) phải CHÍNH XÁC là giá trị hex của /Contents của
+        // signature dict này: dạng `<hex>` nằm trọn trong hố, hoặc `hex` với '<' ngay
+        // trước a1 và '>' ngay tại b0 (cách Adobe/ bản ký của app này). Hố lệch/rộng
+        // hơn Contents (che thêm byte không được ký) là thủ thuật "signature wrapping".
+        let hole = &bytes[a1..b0];
+        let (hex, lt) = if hole.first() == Some(&b'<') && hole.last() == Some(&b'>') && hole.len() >= 2 {
+            (&hole[1..hole.len() - 1], a1)
+        } else if a1 >= 1 && bytes[a1 - 1] == b'<' && bytes.get(b0) == Some(&b'>') {
+            (hole, a1 - 1)
+        } else {
+            let mut c = broken(&bytes, "contents_hole_mismatch");
+            c.revision = out.len() + 1;
+            out.push(c);
+            continue;
+        };
+        if !contents_value_starts_at(&bytes, br_pos, lt) {
+            let mut c = broken(&bytes, "contents_hole_mismatch");
+            c.revision = out.len() + 1;
+            out.push(c);
+            continue;
+        }
         let Some(mut cms_der) = from_hex(hex) else {
-            let mut c = broken(&bytes);
+            let mut c = broken(&bytes, "contents_not_hex");
             c.revision = out.len() + 1;
             out.push(c);
             continue;
@@ -1283,11 +1380,17 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
         let covers_document = b0 + b1 == bytes.len();
         let meta = sig_dict_meta(&bytes, br_pos, b0);
         let later_changes_are_signatures = !covers_document && later_changes_only_signatures(&bytes, b0 + b1);
+        let sub_filter = meta.get("SubFilter").cloned().unwrap_or_default();
 
-        let mut check = match verify_cms(&cms_der, &bytes[a0..a0 + a1], &bytes[b0..b0 + b1]) {
+        let mut check = match verify_cms(&cms_der, &bytes[a0..a0 + a1], &bytes[b0..b0 + b1], &sub_filter, &roots) {
             Ok(c) => c,
             // signer rỗng → UI hiện nhãn "không đọc được" theo ngôn ngữ giao diện.
-            Err(_) => SignatureCheck::default(),
+            Err(_) => SignatureCheck {
+                problem: "cms_unreadable".into(),
+                time_source: "none".into(),
+                timestamp_status: "none".into(),
+                ..Default::default()
+            },
         };
         check.covers_document = covers_document;
         check.later_changes_are_signatures = later_changes_are_signatures;
@@ -1295,9 +1398,16 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
         check.reason = meta.get("Reason").cloned().unwrap_or_default();
         check.location = meta.get("Location").cloned().unwrap_or_default();
         check.contact_info = meta.get("ContactInfo").cloned().unwrap_or_default();
-        check.sub_filter = meta.get("SubFilter").cloned().unwrap_or_default();
+        check.sub_filter = sub_filter;
+        // /M (và signingTime) do NGƯỜI KÝ tự khai: chỉ hiển thị, kèm nhãn nguồn.
         if check.sign_time.is_empty() {
-            check.sign_time = meta.get("M").map(|m| pdf_date_display(m)).unwrap_or_default();
+            if let Some(m) = meta.get("M") {
+                check.sign_time = pdf_date_display(m);
+                check.time_source = "signer-claimed".into();
+            }
+        }
+        if check.time_source.is_empty() {
+            check.time_source = if check.sign_time.is_empty() { "none" } else { "signer-claimed" }.into();
         }
         if check.signer.is_empty() || check.signer.starts_with('(') {
             if !check.name.is_empty() {
@@ -1310,20 +1420,48 @@ pub fn verify_signatures(input: &Path) -> Result<Vec<SignatureCheck>, EngineErro
     Ok(out)
 }
 
+/// Giá trị của khoá `/Contents` trong signature dict chứa `/ByteRange` ở
+/// `br_pos` có bắt đầu đúng tại offset `lt` (vị trí '<') không.
+fn contents_value_starts_at(bytes: &[u8], br_pos: usize, lt: usize) -> bool {
+    let (from, to) = sig_object_range(bytes, br_pos, lt);
+    let win = &bytes[from..to];
+    let mut i = 0;
+    while let Some(p) = find_from(win, b"/Contents", i) {
+        i = p + 9;
+        if win.get(i).map(|c| c.is_ascii_alphanumeric()).unwrap_or(false) {
+            continue; // /ContentsXyz
+        }
+        let mut j = i;
+        while j < win.len() && win[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if from + j == lt {
+            return true;
+        }
+    }
+    false
+}
+
 /// Vùng byte của object chứa `/ByteRange` ở `br_pos` (từ " obj" gần nhất phía
 /// trước tới "endobj" sau `contents_end`). Luôn trả lát cắt hợp lệ — `from` và
 /// `to` tính từ hai phép dò độc lập nên có thể đảo ngược trên tệp dị dạng
 /// (trước đây gây panic "slice index starts at … ends at …").
 fn sig_object_window(bytes: &[u8], br_pos: usize, contents_end: usize) -> &[u8] {
+    let (from, to) = sig_object_range(bytes, br_pos, contents_end);
+    &bytes[from..to]
+}
+
+/// Như `sig_object_window` nhưng trả [from, to) tuyệt đối. Việc dò "endobj" bị
+/// chặn trong 64 KB sau `contents_end` (trước đây quét tới hết file cho mỗi chuỗi
+/// "/ByteRange" → O(n²) với tệp rải nhiều chuỗi mồi).
+fn sig_object_range(bytes: &[u8], br_pos: usize, contents_end: usize) -> (usize, usize) {
     const BACK: usize = 256 * 1024;
     let lo = br_pos.saturating_sub(BACK);
     let from = rfind(&bytes[lo..br_pos.min(bytes.len())], b"obj").map(|p| p + lo).unwrap_or(lo);
-    let to = find_from(bytes, b"endobj", contents_end.min(bytes.len()))
-        .unwrap_or(bytes.len())
-        .min(contents_end.saturating_add(65536))
-        .min(bytes.len())
-        .max(from);
-    &bytes[from..to]
+    let ce = contents_end.min(bytes.len());
+    let limit = ce.saturating_add(65536).min(bytes.len());
+    let to = find_from(&bytes[..limit], b"endobj", ce).unwrap_or(limit).max(from);
+    (from, to)
 }
 
 /// Signature dict chứa `/ByteRange` ở `br_pos` là chữ ký quyền sử dụng
@@ -1667,14 +1805,21 @@ fn hash_two(alg: HashAlg, a: &[u8], b: &[u8]) -> Vec<u8> {
     }
 }
 
-fn verify_cms(cms_der: &[u8], part1: &[u8], part2: &[u8]) -> Result<SignatureCheck, EngineError> {
-    use cms::content_info::ContentInfo;
-    use cms::signed_data::{SignedData, SignerIdentifier};
+fn hash_name(a: HashAlg) -> &'static str {
+    match a {
+        HashAlg::Sha1 => "SHA-1",
+        HashAlg::Sha256 => "SHA-256",
+        HashAlg::Sha384 => "SHA-384",
+        HashAlg::Sha512 => "SHA-512",
+    }
+}
 
-    let ci = ContentInfo::from_der(cms_der).map_err(eng("parse ContentInfo"))?;
-    let sd = ci.content.decode_as::<SignedData>().map_err(eng("decode SignedData"))?;
-    let certs: Vec<x509_cert::Certificate> = sd
-        .certificates
+const OID_TIMESTAMP_TOKEN: &str = "1.2.840.113549.1.9.16.2.14";
+const OID_CT_TSTINFO: &str = "1.2.840.113549.1.9.16.1.4";
+const OID_EKU_TIMESTAMPING: &str = "1.3.6.1.5.5.7.3.8";
+
+fn certs_of(sd: &cms::signed_data::SignedData) -> Vec<x509_cert::Certificate> {
+    sd.certificates
         .as_ref()
         .map(|set| {
             set.0
@@ -1685,7 +1830,306 @@ fn verify_cms(cms_der: &[u8], part1: &[u8], part2: &[u8]) -> Result<SignatureChe
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Cert khớp SignerIdentifier (issuer+serial hoặc SubjectKeyIdentifier).
+fn find_signer_cert<'a>(
+    certs: &'a [x509_cert::Certificate],
+    sid: &cms::signed_data::SignerIdentifier,
+) -> Option<&'a x509_cert::Certificate> {
+    use cms::signed_data::SignerIdentifier;
+    match sid {
+        SignerIdentifier::IssuerAndSerialNumber(isn) => certs
+            .iter()
+            .find(|c| c.tbs_certificate.serial_number == isn.serial_number && c.tbs_certificate.issuer == isn.issuer),
+        SignerIdentifier::SubjectKeyIdentifier(ski) => certs.iter().find(|c| {
+            c.tbs_certificate
+                .extensions
+                .as_ref()
+                .and_then(|exts| exts.iter().find(|e| e.extn_id.to_string() == "2.5.29.14"))
+                .and_then(|e| x509_cert::ext::pkix::SubjectKeyIdentifier::from_der(e.extn_value.as_bytes()).ok())
+                .map(|k| k.0.as_bytes() == ski.0.as_bytes())
+                .unwrap_or(false)
+        }),
+    }
+}
+
+fn message_digest_attr(si: &cms::signed_data::SignerInfo) -> Option<Vec<u8>> {
+    let attrs = si.signed_attrs.as_ref()?;
+    let attr = attrs.iter().find(|a| a.oid == const_oid::db::rfc5911::ID_MESSAGE_DIGEST)?;
+    let v = attr.values.iter().next()?;
+    v.decode_as::<der::asn1::OctetString>().ok().map(|os| os.as_bytes().to_vec())
+}
+
+fn signing_time_attr(si: &cms::signed_data::SignerInfo) -> Option<u64> {
+    let attrs = si.signed_attrs.as_ref()?;
+    let attr = attrs.iter().find(|a| a.oid == const_oid::db::rfc5911::ID_SIGNING_TIME)?;
+    let v = attr.values.iter().next()?;
+    let t = v.to_der().and_then(|d| x509_cert::time::Time::from_der(&d)).ok()?;
+    Some(t.to_unix_duration().as_secs())
+}
+
+fn hash_one(alg: HashAlg, data: &[u8]) -> Vec<u8> {
+    hash_two(alg, data, &[])
+}
+
+/// TLV DER tối giản, không panic: (tag, nội dung, phần còn lại).
+fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let tag = *b.first()?;
+    let l = *b.get(1)?;
+    let (len, hdr) = if l < 0x80 {
+        (l as usize, 2usize)
+    } else {
+        let n = (l & 0x7f) as usize;
+        if n == 0 || n > 4 || b.len() < 2 + n {
+            return None;
+        }
+        (b[2..2 + n].iter().fold(0usize, |a, &x| (a << 8) | x as usize), 2 + n)
+    };
+    let end = hdr.checked_add(len)?;
+    if end > b.len() {
+        return None;
+    }
+    Some((tag, &b[hdr..end], &b[end..]))
+}
+
+/// TSTInfo (RFC 3161) → (OID băm imprint, imprint, genTime epoch giây).
+fn parse_tstinfo(tst: &[u8]) -> Option<(const_oid::ObjectIdentifier, Vec<u8>, u64)> {
+    let (t, seq, _) = tlv(tst)?;
+    if t != 0x30 {
+        return None;
+    }
+    let (t, _ver, r) = tlv(seq)?;
+    if t != 0x02 {
+        return None;
+    }
+    let (t, _policy, r) = tlv(r)?;
+    if t != 0x06 {
+        return None;
+    }
+    let (t, mi, r) = tlv(r)?;
+    if t != 0x30 {
+        return None;
+    }
+    let (t, algid, mi_rest) = tlv(mi)?;
+    if t != 0x30 {
+        return None;
+    }
+    let (t, oid_b, _) = tlv(algid)?;
+    if t != 0x06 {
+        return None;
+    }
+    let oid = const_oid::ObjectIdentifier::from_bytes(oid_b).ok()?;
+    let (t, imprint, _) = tlv(mi_rest)?;
+    if t != 0x04 {
+        return None;
+    }
+    let (t, _serial, r) = tlv(r)?;
+    if t != 0x02 {
+        return None;
+    }
+    let (t, gt, _) = tlv(r)?;
+    if t != 0x18 {
+        return None;
+    }
+    // "YYYYMMDDHHMMSS[.fff]Z"
+    let s = std::str::from_utf8(gt).ok()?;
+    let s = s.strip_suffix('Z')?;
+    let (main, frac) = match s.split_once('.') {
+        Some((m, f)) => (m, f),
+        None => (s, ""),
+    };
+    if main.len() != 14 || !main.bytes().all(|c| c.is_ascii_digit()) || !frac.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = |a: usize, b: usize| main[a..b].parse::<u32>().ok();
+    let dt = der::DateTime::new(n(0, 4)? as u16, n(4, 6)? as u8, n(6, 8)? as u8, n(8, 10)? as u8, n(10, 12)? as u8, n(12, 14)? as u8)
+        .ok()?;
+    Some((oid, imprint.to_vec(), dt.unix_duration().as_secs()))
+}
+
+/// Dấu thời gian RFC 3161 đã kiểm.
+struct TsOk {
+    time: u64,
+    tsa: String,
+    tsa_trusted: bool,
+}
+
+enum Ts {
+    None,
+    Invalid,
+    Ok(TsOk),
+}
+
+/// Kiểm unsigned attr signatureTimeStampToken: imprint = băm của chữ ký, chữ ký
+/// của TSA hợp lệ trên TSTInfo, cert TSA có EKU id-kp-timeStamping.
+fn check_timestamp(si: &cms::signed_data::SignerInfo, roots: &[x509_cert::Certificate]) -> Ts {
+    let Some(attr) = si
+        .unsigned_attrs
+        .as_ref()
+        .and_then(|a| a.iter().find(|a| a.oid.to_string() == OID_TIMESTAMP_TOKEN))
+    else {
+        return Ts::None;
+    };
+    match check_timestamp_inner(si, attr, roots) {
+        Some(t) => Ts::Ok(t),
+        None => Ts::Invalid,
+    }
+}
+
+fn check_timestamp_inner(
+    si: &cms::signed_data::SignerInfo,
+    attr: &x509_cert::attr::Attribute,
+    roots: &[x509_cert::Certificate],
+) -> Option<TsOk> {
+    use cms::content_info::ContentInfo;
+    use cms::signed_data::SignedData;
+    let v = attr.values.iter().next()?;
+    let ci = ContentInfo::from_der(&v.to_der().ok()?).ok()?;
+    let sd = ci.content.decode_as::<SignedData>().ok()?;
+    if sd.encap_content_info.econtent_type.to_string() != OID_CT_TSTINFO {
+        return None;
+    }
+    let tst = sd.encap_content_info.econtent.as_ref()?.value().to_vec();
+    let (imprint_oid, imprint, gen_time) = parse_tstinfo(&tst)?;
+    let ialg = hash_alg(&imprint_oid)?;
+    if hash_one(ialg, si.signature.as_bytes()) != imprint {
+        return None; // dấu thời gian của chữ ký KHÁC
+    }
+    let tsi = sd.signer_infos.0.iter().next()?;
+    let certs = certs_of(&sd);
+    let tcert = find_signer_cert(&certs, &tsi.sid)?;
+    let talg = hash_alg(&tsi.digest_alg.oid)?;
+    if message_digest_attr(tsi)? != hash_one(talg, &tst) {
+        return None;
+    }
+    if !verify_signed_attrs(tcert, tsi, talg)? {
+        return None;
+    }
+    // RFC 3161 §2.3: cert TSA phải có EKU timeStamping (không thì bất kỳ cert ký
+    // nào cũng "đóng dấu thời gian" được cho chính mình).
+    let eku_ok = tcert
+        .tbs_certificate
+        .extensions
+        .as_ref()
+        .and_then(|exts| exts.iter().find(|e| e.extn_id.to_string() == "2.5.29.37"))
+        .and_then(|e| x509_cert::ext::pkix::ExtendedKeyUsage::from_der(e.extn_value.as_bytes()).ok())
+        .map(|k| k.0.iter().any(|o| o.to_string() == OID_EKU_TIMESTAMPING))
+        .unwrap_or(false);
+    if !eku_ok {
+        return None;
+    }
+    let tsa = common_name(tcert).unwrap_or_else(|| tcert.tbs_certificate.subject.to_string());
+    let tsa_trusted = assess_chain(tcert, &certs, roots, gen_time) == "trusted";
+    Some(TsOk { time: gen_time, tsa, tsa_trusted })
+}
+
+fn rsa_verify(spki_der: &[u8], alg: HashAlg, msg: &[u8], sig: &[u8]) -> Option<bool> {
+    use rsa::pkcs1v15::Signature;
+    use rsa::RsaPublicKey;
+    use spki::DecodePublicKey;
+    let pubkey = RsaPublicKey::from_public_key_der(spki_der).ok()?;
+    let sig = Signature::try_from(sig).ok()?;
+    Some(match alg {
+        HashAlg::Sha1 => VerifyingKey::<sha1::Sha1>::new(pubkey).verify(msg, &sig).is_ok(),
+        HashAlg::Sha256 => VerifyingKey::<Sha256>::new(pubkey).verify(msg, &sig).is_ok(),
+        HashAlg::Sha384 => VerifyingKey::<sha2::Sha384>::new(pubkey).verify(msg, &sig).is_ok(),
+        HashAlg::Sha512 => VerifyingKey::<sha2::Sha512>::new(pubkey).verify(msg, &sig).is_ok(),
+    })
+}
+
+/// Chữ ký của `child` (trên TBS) có phải do khoá của `parent` không (RSA PKCS#1 v1.5).
+fn cert_signed_by(child: &x509_cert::Certificate, parent: &x509_cert::Certificate) -> Option<bool> {
+    let alg = match child.signature_algorithm.oid.to_string().as_str() {
+        "1.2.840.113549.1.1.5" => HashAlg::Sha1,
+        "1.2.840.113549.1.1.11" => HashAlg::Sha256,
+        "1.2.840.113549.1.1.12" => HashAlg::Sha384,
+        "1.2.840.113549.1.1.13" => HashAlg::Sha512,
+        _ => return None,
+    };
+    let tbs = child.tbs_certificate.to_der().ok()?;
+    let spki = parent.tbs_certificate.subject_public_key_info.to_der().ok()?;
+    rsa_verify(&spki, alg, &tbs, child.signature.raw_bytes())
+}
+
+fn cert_is_ca(c: &x509_cert::Certificate) -> bool {
+    c.tbs_certificate
+        .extensions
+        .as_ref()
+        .and_then(|exts| exts.iter().find(|e| e.extn_id.to_string() == "2.5.29.19"))
+        .and_then(|e| x509_cert::ext::pkix::BasicConstraints::from_der(e.extn_value.as_bytes()).ok())
+        .map(|b| b.ca)
+        .unwrap_or(false)
+}
+
+fn cert_valid_at(c: &x509_cert::Certificate, at: u64) -> bool {
+    let v = &c.tbs_certificate.validity;
+    at >= v.not_before.to_unix_duration().as_secs() && at <= v.not_after.to_unix_duration().as_secs()
+}
+
+/// Dựng chuỗi từ `leaf` qua `pool` (các cert kèm trong CMS) tới một gốc trong
+/// `roots`, kiểm CHỮ KÝ từng mắt xích + CA + hiệu lực tại `at`.
+/// Trả: "trusted" | "self-signed" | "unknown-root" | "incomplete" | "invalid-chain".
+/// Không kiểm thu hồi (CRL/OCSP), keyUsage/EKU của người ký, ràng buộc tên/độ dài.
+fn assess_chain(
+    leaf: &x509_cert::Certificate,
+    pool: &[x509_cert::Certificate],
+    roots: &[x509_cert::Certificate],
+    at: u64,
+) -> &'static str {
+    let mut cur = leaf.clone();
+    for depth in 0..8 {
+        let cur_der = cur.to_der().ok();
+        // Chính nó được ghim làm gốc tin cậy.
+        if roots.iter().any(|r| r.to_der().ok() == cur_der) {
+            return if cert_valid_at(&cur, at) || depth == 0 { "trusted" } else { "invalid-chain" };
+        }
+        // Do một gốc tin cậy cấp.
+        if let Some(r) = roots
+            .iter()
+            .find(|r| r.tbs_certificate.subject == cur.tbs_certificate.issuer && cert_signed_by(&cur, r) == Some(true))
+        {
+            return if cert_valid_at(r, at) { "trusted" } else { "invalid-chain" };
+        }
+        if cur.tbs_certificate.subject == cur.tbs_certificate.issuer {
+            return match cert_signed_by(&cur, &cur) {
+                Some(true) if depth == 0 => "self-signed",
+                Some(true) => "unknown-root",
+                _ => "invalid-chain",
+            };
+        }
+        let issuers: Vec<&x509_cert::Certificate> = pool
+            .iter()
+            .filter(|p| p.tbs_certificate.subject == cur.tbs_certificate.issuer && p.to_der().ok() != cur_der)
+            .collect();
+        if issuers.is_empty() {
+            return "incomplete";
+        }
+        let Some(p) = issuers.into_iter().find(|p| cert_signed_by(&cur, p) == Some(true)) else {
+            return "invalid-chain";
+        };
+        if !cert_is_ca(p) || !cert_valid_at(p, at) {
+            return "invalid-chain";
+        }
+        cur = p.clone();
+    }
+    "invalid-chain"
+}
+
+fn verify_cms(
+    cms_der: &[u8],
+    part1: &[u8],
+    part2: &[u8],
+    sub_filter: &str,
+    roots: &[x509_cert::Certificate],
+) -> Result<SignatureCheck, EngineError> {
+    use cms::content_info::ContentInfo;
+    use cms::signed_data::SignedData;
+
+    let ci = ContentInfo::from_der(cms_der).map_err(eng("parse ContentInfo"))?;
+    let sd = ci.content.decode_as::<SignedData>().map_err(eng("decode SignedData"))?;
+    let certs = certs_of(&sd);
     let signer_info = sd
         .signer_infos
         .0
@@ -1693,52 +2137,89 @@ fn verify_cms(cms_der: &[u8], part1: &[u8], part2: &[u8]) -> Result<SignatureChe
         .iter()
         .next()
         .ok_or_else(|| fail("CMS thiếu signerInfo"))?;
-    // Cert người ký = cert khớp issuer+serial của SignerIdentifier.
-    let cert = match &signer_info.sid {
-        SignerIdentifier::IssuerAndSerialNumber(isn) => certs
-            .iter()
-            .find(|c| c.tbs_certificate.serial_number == isn.serial_number && c.tbs_certificate.issuer == isn.issuer)
-            .or(certs.first()),
-        _ => certs.first(),
-    }
-    .cloned()
-    .ok_or_else(|| fail("CMS thiếu certificate"))?;
+    let mut problems: Vec<String> = Vec::new();
+    // Cert người ký = cert khớp SignerIdentifier. Không khớp → vẫn thử cert đầu
+    // (chữ ký RSA vẫn chứng minh khoá nào đã ký) nhưng gắn cờ.
+    let cert = match find_signer_cert(&certs, &signer_info.sid) {
+        Some(c) => c.clone(),
+        None => {
+            problems.push("signer_cert_unmatched".into());
+            certs.first().cloned().ok_or_else(|| fail("CMS thiếu certificate"))?
+        }
+    };
     let signer = common_name(&cert).unwrap_or_else(|| "(không rõ)".into());
 
-    let alg = hash_alg(&signer_info.digest_alg.oid).unwrap_or(HashAlg::Sha256);
-    let digest = hash_two(alg, part1, part2);
-
+    // Digest KHÔNG hỗ trợ ⇒ không được rơi âm thầm về SHA-256 rồi báo nguyên vẹn.
+    let alg = hash_alg(&signer_info.digest_alg.oid);
     let mut digest_matches = false;
-    let mut sign_secs: Option<u64> = None;
-    if let Some(attrs) = signer_info.signed_attrs.as_ref() {
-        for attr in attrs.iter() {
-            if attr.oid == const_oid::db::rfc5911::ID_MESSAGE_DIGEST {
-                if let Some(v) = attr.values.iter().next() {
-                    if let Ok(os) = v.decode_as::<der::asn1::OctetString>() {
-                        digest_matches = os.as_bytes() == digest.as_slice();
-                    }
-                }
-            } else if attr.oid == const_oid::db::rfc5911::ID_SIGNING_TIME {
-                if let Some(v) = attr.values.iter().next() {
-                    if let Ok(t) = v.to_der().and_then(|d| x509_cert::time::Time::from_der(&d)) {
-                        sign_secs = Some(t.to_unix_duration().as_secs());
-                    }
-                }
+    let mut crypto_valid = false;
+    if let Some(alg) = alg {
+        let sig_digest = message_digest_attr(signer_info);
+        let econtent = sd.encap_content_info.econtent.as_ref().map(|a| a.value().to_vec());
+        digest_matches = match (&sig_digest, &econtent) {
+            // detached chuẩn: messageDigest = băm(ByteRange)
+            (Some(md), None) => *md == hash_two(alg, part1, part2),
+            // adbe.pkcs7.sha1: eContent = SHA-1(ByteRange), messageDigest = băm(eContent)
+            (Some(md), Some(c)) if sub_filter == "adbe.pkcs7.sha1" => {
+                c.as_slice() == hash_two(HashAlg::Sha1, part1, part2).as_slice() && *md == hash_one(alg, c)
             }
+            _ => false,
+        };
+        crypto_valid = verify_signed_attrs(&cert, signer_info, alg).unwrap_or(false);
+    } else {
+        problems.push(format!("digest_alg_unsupported:{}", signer_info.digest_alg.oid));
+    }
+    if !crypto_valid && alg.is_some() {
+        let so = signer_info.signature_algorithm.oid.to_string();
+        if !matches!(
+            so.as_str(),
+            "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.5" | "1.2.840.113549.1.1.11" | "1.2.840.113549.1.1.12" | "1.2.840.113549.1.1.13"
+        ) {
+            problems.push(format!("signature_alg_unsupported:{so}"));
         }
     }
-    let crypto_valid = verify_signed_attrs(&cert, signer_info, alg).unwrap_or(false);
     let details = cert_details(&cert);
-    let when = sign_secs.unwrap_or_else(time_now_secs);
+    let claimed = signing_time_attr(signer_info);
+    let now = time_now_secs();
+    // Chỉ dấu thời gian RFC 3161 ĐÃ KIỂM mới là thời gian tin cậy.
+    let ts = check_timestamp(signer_info, roots);
+    let (when, time_source, sign_time, time_verified, ts_status, ts_tsa, ts_trusted) = match &ts {
+        Ts::Ok(t) => (t.time, "timestamp", fmt_utc(t.time), true, "valid", t.tsa.clone(), t.tsa_trusted),
+        other => (
+            now,
+            if claimed.is_some() { "signer-claimed" } else { "none" },
+            claimed.map(fmt_utc).unwrap_or_default(),
+            false,
+            if matches!(other, Ts::Invalid) { "invalid" } else { "none" },
+            String::new(),
+            false,
+        ),
+    };
+    if matches!(ts, Ts::Invalid) {
+        problems.push("timestamp_invalid".into());
+    }
     let cert_valid_at_signing = when >= details.not_before_secs && when <= details.not_after_secs;
+    let cert_valid_now = now >= details.not_before_secs && now <= details.not_after_secs;
+    let chain_status = assess_chain(&cert, &certs, roots, when);
+    let identity_trusted = chain_status == "trusted" && cert_valid_at_signing && crypto_valid && digest_matches;
     Ok(SignatureCheck {
         signer,
         crypto_valid,
         digest_matches,
-        sign_time: sign_secs.map(|s| fmt_utc(s)).unwrap_or_default(),
+        sign_time,
         cert: details,
         chain_len: certs.len(),
         cert_valid_at_signing,
+        cert_valid_now,
+        digest_alg: alg.map(|a| hash_name(a).to_string()).unwrap_or_default(),
+        time_source: time_source.into(),
+        time_verified,
+        timestamp_status: ts_status.into(),
+        timestamp_tsa: ts_tsa,
+        timestamp_tsa_trusted: ts_trusted,
+        chain_status: chain_status.into(),
+        identity_trusted,
+        problem: problems.join(";"),
         ..Default::default()
     })
 }
@@ -1748,22 +2229,11 @@ fn verify_signed_attrs(
     signer_info: &cms::signed_data::SignerInfo,
     alg: HashAlg,
 ) -> Option<bool> {
-    use rsa::pkcs1v15::Signature;
-    use rsa::RsaPublicKey;
-    use spki::DecodePublicKey;
-
     let attrs = signer_info.signed_attrs.as_ref()?;
     // Dữ liệu ký = DER của signed attributes dưới tag SET OF (0x31).
     let signed_der = attrs.to_der().ok()?;
     let spki_der = cert.tbs_certificate.subject_public_key_info.to_der().ok()?;
-    let pubkey = RsaPublicKey::from_public_key_der(&spki_der).ok()?;
-    let sig = Signature::try_from(signer_info.signature.as_bytes()).ok()?;
-    Some(match alg {
-        HashAlg::Sha1 => VerifyingKey::<sha1::Sha1>::new(pubkey).verify(&signed_der, &sig).is_ok(),
-        HashAlg::Sha256 => VerifyingKey::<Sha256>::new(pubkey).verify(&signed_der, &sig).is_ok(),
-        HashAlg::Sha384 => VerifyingKey::<sha2::Sha384>::new(pubkey).verify(&signed_der, &sig).is_ok(),
-        HashAlg::Sha512 => VerifyingKey::<sha2::Sha512>::new(pubkey).verify(&signed_der, &sig).is_ok(),
-    })
+    rsa_verify(&spki_der, alg, &signed_der, signer_info.signature.as_bytes())
 }
 
 fn cert_details(cert: &x509_cert::Certificate) -> CertDetails {
@@ -1868,14 +2338,16 @@ fn der_total_len(der: &[u8]) -> Option<usize> {
         return Some(2 + len_byte as usize);
     }
     let num = (len_byte & 0x7f) as usize;
-    if num == 0 || der.len() < 2 + num {
+    // Độ dài > 8 byte không thể là độ dài thật; tránh tràn số học (panic ở bản
+    // debug) với DER độc hại như `30 88 FF FF FF FF FF FF FF FF`.
+    if num == 0 || num > 8 || der.len() < 2 + num {
         return None;
     }
     let mut len = 0usize;
     for &b in &der[2..2 + num] {
-        len = (len << 8) | b as usize;
+        len = len.checked_shl(8)? | b as usize;
     }
-    Some(2 + num + len)
+    (2usize + num).checked_add(len)
 }
 
 fn hex_val(b: u8) -> Option<u8> {

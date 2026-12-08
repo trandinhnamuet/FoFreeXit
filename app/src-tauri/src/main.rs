@@ -1220,6 +1220,10 @@ struct SignatureCheckDto {
     digest_matches: bool,
     covers_document: bool,
     valid: bool,
+    /// Danh tính người ký đáng tin (chuỗi chứng chỉ tới gốc tin cậy). Mặc định
+    /// luôn false: `valid` chỉ nói về toàn vẹn toán học, không phải "đáng tin".
+    identity_trusted: bool,
+    problem: String,
 }
 
 /// Xác thực mọi chữ ký trong `input`.
@@ -1235,6 +1239,8 @@ fn sig_verify(input: String) -> Result<Vec<SignatureCheckDto>, String> {
             digest_matches: c.digest_matches,
             covers_document: c.covers_document,
             valid: c.is_valid(),
+            identity_trusted: c.identity_trusted,
+            problem: c.problem.clone(),
         })
         .collect())
 }
@@ -1838,8 +1844,14 @@ fn main() {
             cmd_signx::batch_pick_files,
             cmd_signx::batch_list_folder
         ])
-        .run(tauri::generate_context!())
-        .expect("lỗi khi chạy ứng dụng Tauri");
+        .build(tauri::generate_context!())
+        .expect("lỗi khi chạy ứng dụng Tauri")
+        .run(|_app, event| {
+            // Bản qpdf-repair tạm (ff_repaired_*) được UI dùng suốt phiên nên chỉ xoá được lúc thoát.
+            if let tauri::RunEvent::Exit = event {
+                ff_engine::cleanup_repaired_temp();
+            }
+        });
 }
 
 #[cfg(test)]

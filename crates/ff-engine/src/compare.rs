@@ -202,6 +202,92 @@ fn union(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// Chuyển hộp từ toạ độ user-space của PDFium (chưa xoay, gốc theo MediaBox) sang toạ độ HIỂN THỊ của
+/// trang (đã áp /Rotate và trừ góc CropBox, gốc dưới-trái, cùng hệ với `old_sizes`/`new_sizes` và hộp
+/// Graphics/PageInserted). Không quy đổi thì trang xoay hoặc có CropBox/MediaBox lệch gốc sẽ tô sai chỗ
+/// và `pt_to_px` loại nhầm vùng khi diff ảnh (chữ đổi vẫn bị báo thêm là Graphics).
+pub(crate) struct DisplayMap {
+    l: f32,
+    b: f32,
+    w: f32,
+    h: f32,
+    rot: u16,
+}
+
+impl DisplayMap {
+    pub(crate) fn of(page: &PdfPage) -> Self {
+        let tup = |r: PdfRect| (r.left().value, r.bottom().value, r.right().value, r.top().value);
+        let media = page.boundaries().media().ok().map(|b| tup(b.bounds));
+        let crop = page.boundaries().crop().ok().map(|b| tup(b.bounds));
+        // Giống `meta::visible_box`: CropBox ∩ MediaBox; rỗng thì lấy MediaBox.
+        let (l, b, r, t) = match (media, crop) {
+            (Some(m), Some(c)) => {
+                let i = (m.0.max(c.0), m.1.max(c.1), m.2.min(c.2), m.3.min(c.3));
+                if i.2 > i.0 && i.3 > i.1 { i } else { m }
+            }
+            (Some(m), None) => m,
+            (None, Some(c)) => c,
+            (None, None) => (0.0, 0.0, page.width().value, page.height().value),
+        };
+        let rot = match page.rotation() {
+            Ok(PdfPageRenderRotation::Degrees90) => 90,
+            Ok(PdfPageRenderRotation::Degrees180) => 180,
+            Ok(PdfPageRenderRotation::Degrees270) => 270,
+            _ => 0,
+        };
+        DisplayMap { l, b, w: r - l, h: t - b, rot }
+    }
+
+    pub(crate) fn point(&self, x: f32, y: f32) -> (f32, f32) {
+        let (u, v) = (x - self.l, y - self.b);
+        match self.rot {
+            90 => (v, self.w - u),
+            180 => (self.w - u, self.h - v),
+            270 => (self.h - v, u),
+            _ => (u, v),
+        }
+    }
+
+    pub(crate) fn rect(&self, r: Rect) -> Rect {
+        let (x0, y0) = self.point(r.left, r.bottom);
+        let (x1, y1) = self.point(r.right, r.top);
+        Rect { left: x0.min(x1), bottom: y0.min(y1), right: x0.max(x1), top: y0.max(y1) }
+    }
+
+    /// Cùng gốc CropBox nhưng KHÔNG xoay (giữ trục user-space).
+    pub(crate) fn without_rotation(&self) -> DisplayMap {
+        DisplayMap { l: self.l, b: self.b, w: self.w, h: self.h, rot: 0 }
+    }
+
+    /// Góc xoay hiển thị của trang (0/90/180/270, theo chiều kim đồng hồ).
+    pub(crate) fn rotation(&self) -> u16 {
+        self.rot
+    }
+
+    /// Ngược của [`DisplayMap::point`]: điểm hiển thị (gốc dưới-trái) → user-space của PDFium.
+    pub(crate) fn inv_point(&self, x: f32, y: f32) -> (f32, f32) {
+        let (u, v) = match self.rot {
+            90 => (self.w - y, x),
+            180 => (self.w - x, self.h - y),
+            270 => (y, self.h - x),
+            _ => (x, y),
+        };
+        (self.l + u, self.b + v)
+    }
+
+    /// Hộp hiển thị → hộp user-space (annotation /Rect, QuadPoints nằm trong user-space).
+    pub(crate) fn inv_rect(&self, r: Rect) -> Rect {
+        let (x0, y0) = self.inv_point(r.left, r.bottom);
+        let (x1, y1) = self.inv_point(r.right, r.top);
+        Rect { left: x0.min(x1), bottom: y0.min(y1), right: x0.max(x1), top: y0.max(y1) }
+    }
+
+    /// Dựng bảng quy đổi cho mọi trang của tài liệu `doc`.
+    pub(crate) fn all_of(doc: &PdfDocument) -> Vec<DisplayMap> {
+        doc.pages().iter().map(|p| DisplayMap::of(&p)).collect()
+    }
+}
+
 fn pdf_rect(r: &PdfRect) -> Rect {
     Rect { left: r.left().value, bottom: r.bottom().value, right: r.right().value, top: r.top().value }
 }
@@ -212,6 +298,7 @@ fn page_words(page: &PdfPage, page_idx: u16, o: &CompareOptions) -> Vec<Word> {
         Ok(t) => t,
         Err(_) => return Vec::new(),
     };
+    let map = DisplayMap::of(page);
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut rect: Option<Rect> = None;
@@ -239,7 +326,7 @@ fn page_words(page: &PdfPage, page_idx: u16, o: &CompareOptions) -> Vec<Word> {
         cur.push(c.unwrap());
         // loose_bounds: cao theo ascent/descent của font → khung dòng đều nhau.
         if let Ok(b) = ch.loose_bounds().or_else(|_| ch.tight_bounds()) {
-            let r = pdf_rect(&b);
+            let r = map.rect(pdf_rect(&b));
             rect = Some(match rect {
                 None => r,
                 Some(a) => union(a, r),

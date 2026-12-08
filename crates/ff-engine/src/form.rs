@@ -227,7 +227,13 @@ fn collect_fields(doc: &Document) -> Vec<(ObjectId, String, Dictionary)> {
         id: ObjectId,
         prefix: &str,
         out: &mut Vec<(ObjectId, String, Dictionary)>,
+        // Chống vòng /Kids (file hỏng: field trỏ ngược về tổ tiên) — không có thì đệ quy vô hạn
+        // → tràn stack, cả app chết (không phải lỗi bắt được). `formx::terminal_fields` đã có guard này.
+        seen: &mut std::collections::BTreeSet<ObjectId>,
     ) {
+        if !seen.insert(id) || seen.len() > 100_000 {
+            return;
+        }
         let Ok(dict) = doc.get_object(id).and_then(Object::as_dict) else { return };
         let partial = dict.get(b"T").ok().and_then(text_of);
         let full = match &partial {
@@ -260,16 +266,17 @@ fn collect_fields(doc: &Document) -> Vec<(ObjectId, String, Dictionary)> {
             }
         } else {
             for kid in kid_fields {
-                walk(doc, kid, &full, out);
+                walk(doc, kid, &full, out, seen);
             }
         }
     }
 
     let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     if let Some(fields) = acroform_fields(doc) {
         for f in fields {
             if let Ok(id) = f.as_reference() {
-                walk(doc, id, "", &mut out);
+                walk(doc, id, "", &mut out, &mut seen);
             }
         }
     }
@@ -292,7 +299,13 @@ pub(crate) fn effective_ft(doc: &Document, dict: &Dictionary) -> Option<Vec<u8>>
         return Some(ft.to_vec());
     }
     let mut parent = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    // Giới hạn độ sâu: /Parent vòng tròn (file hỏng) làm vòng lặp treo vĩnh viễn.
+    let mut depth = 0;
     while let Some(pid) = parent {
+        depth += 1;
+        if depth > 64 {
+            return None;
+        }
         let p = doc.get_object(pid).and_then(Object::as_dict).ok()?;
         if let Ok(ft) = p.get(b"FT").and_then(Object::as_name) {
             return Some(ft.to_vec());
@@ -830,9 +843,67 @@ fn generate_missing_appearances(doc: &mut Document) -> usize {
     built
 }
 
-/// Bản tạm của `input` đã dựng appearance còn thiếu, hoặc None nếu không cần /
-/// không làm được (file mã hoá, lopdf không đọc được…) → flatten file gốc.
-fn with_generated_appearances(input: &Path) -> Option<std::path::PathBuf> {
+/// Khoá tạm trong dict trang để cất các chú thích KHÔNG phải widget trong lúc PDFium flatten.
+const STASH_KEY: &[u8] = b"FFStashAnnots";
+
+/// Cất chú thích không phải Widget (Link, Highlight, ghi chú Text, FreeText, Stamp...) khỏi /Annots
+/// của mọi trang sang khoá tạm `STASH_KEY`. `FPDFPage_Flatten` của PDFium làm phẳng/xoá MỌI
+/// annotation trên trang (kể cả Link và ghi chú), trong khi "Flatten form" chỉ được đụng tới ô nhập
+/// — không cất thì liên kết bấm được và bình luận của người dùng biến mất sau khi flatten form.
+/// Trả số chú thích đã cất.
+fn stash_non_widget_annots(doc: &mut Document) -> usize {
+    let mut stashed = 0;
+    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    for pid in pages {
+        let items: Vec<Object> = match doc.get_dictionary(pid).ok().and_then(|p| p.get(b"Annots").ok()) {
+            Some(Object::Reference(r)) => doc.get_object(*r).and_then(Object::as_array).ok().cloned().unwrap_or_default(),
+            Some(Object::Array(a)) => a.clone(),
+            _ => continue,
+        };
+        let is_widget = |o: &Object| -> bool {
+            let d = match o {
+                Object::Reference(id) => doc.get_object(*id).and_then(Object::as_dict).ok(),
+                Object::Dictionary(d) => Some(d),
+                _ => None,
+            };
+            d.map(|d| d.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget")).unwrap_or(false)
+        };
+        let (widgets, others): (Vec<Object>, Vec<Object>) = items.into_iter().partition(|o| is_widget(o));
+        if others.is_empty() {
+            continue;
+        }
+        stashed += others.len();
+        if let Ok(p) = doc.get_dictionary_mut(pid) {
+            p.set("Annots", Object::Array(widgets));
+            p.set(STASH_KEY.to_vec(), Object::Array(others));
+        }
+    }
+    stashed
+}
+
+/// Trả các chú thích đã cất (xem [`stash_non_widget_annots`]) về /Annots của trang trong tệp đã flatten.
+fn restore_stashed_annots(path: &Path) -> Result<(), EngineError> {
+    let mut doc = Document::load(path).map_err(|e| EngineError::Pdfium(format!("flatten: đọc lại kết quả: {e}")))?;
+    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    for pid in pages {
+        let Ok(p) = doc.get_dictionary_mut(pid) else { continue };
+        let Some(Object::Array(mut others)) = p.remove(STASH_KEY) else { continue };
+        let mut cur: Vec<Object> = match p.get(b"Annots") {
+            Ok(Object::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        };
+        cur.append(&mut others);
+        p.set("Annots", Object::Array(cur));
+    }
+    crate::pdfobj::sync_max_id(&mut doc);
+    doc.save(path).map_err(|e| EngineError::Pdfium(format!("flatten: ghi lại chú thích: {e}")))?;
+    Ok(())
+}
+
+/// Bản tạm của `input` đã dựng appearance còn thiếu và cất chú thích không phải widget, hoặc None nếu
+/// không cần / không làm được (file mã hoá, lopdf không đọc được…) → flatten file gốc.
+/// Trả (đường dẫn tạm, có cất chú thích không).
+fn prepare_for_flatten(input: &Path) -> Option<(std::path::PathBuf, bool)> {
     let bytes = std::fs::read(input).ok()?;
     // lopdf tự giải mã file mật khẩu rỗng rồi bỏ /Encrypt khi ghi → không đụng
     // tới file có mã hoá để khỏi làm mất bảo vệ.
@@ -840,7 +911,9 @@ fn with_generated_appearances(input: &Path) -> Option<std::path::PathBuf> {
         return None;
     }
     let mut doc = Document::load_mem(&bytes).ok()?;
-    if generate_missing_appearances(&mut doc) == 0 {
+    let built = generate_missing_appearances(&mut doc);
+    let stashed = stash_non_widget_annots(&mut doc);
+    if built == 0 && stashed == 0 {
         return None;
     }
     let nanos = std::time::SystemTime::now()
@@ -850,7 +923,7 @@ fn with_generated_appearances(input: &Path) -> Option<std::path::PathBuf> {
     let tmp = std::env::temp_dir().join(format!("ff_flatten_ap_{}_{nanos}.pdf", std::process::id()));
     crate::pdfobj::sync_max_id(&mut doc);
     doc.save(&tmp).ok()?;
-    Some(tmp)
+    Some((tmp, stashed > 0))
 }
 
 #[allow(dead_code)]
@@ -875,14 +948,19 @@ pub fn flatten_form(
 ) -> Result<(), EngineError> {
     // Bước phụ trợ, best-effort: lopdf lỗi/panic trên file lạ thì flatten file gốc.
     let prepared = if password.is_none() {
-        std::panic::catch_unwind(|| with_generated_appearances(input)).ok().flatten()
+        std::panic::catch_unwind(|| prepare_for_flatten(input)).ok().flatten()
     } else {
         None
     };
-    let src: &Path = prepared.as_deref().unwrap_or(input);
-    let result = flatten_pdfium(pdfium, src, output, password);
-    if let Some(tmp) = &prepared {
+    let src: &Path = prepared.as_ref().map(|p| p.0.as_path()).unwrap_or(input);
+    let stashed = prepared.as_ref().map(|p| p.1).unwrap_or(false);
+    let mut result = flatten_pdfium(pdfium, src, output, password);
+    if let Some((tmp, _)) = &prepared {
         let _ = std::fs::remove_file(tmp);
+    }
+    // Trả Link/Highlight/ghi chú đã cất về trang (PDFium vừa xoá /Annots).
+    if result.is_ok() && stashed {
+        result = restore_stashed_annots(output);
     }
     if result.is_ok() {
         // Dọn phần PDFium bỏ lại (xem `strip_form_leftovers`). Best-effort:

@@ -645,12 +645,24 @@ pub(crate) fn regen_field(doc: &mut Document, acro: ObjectId, fonts: &mut ApFont
     let value = vals.first().cloned().unwrap_or_default();
     let opts = choice_opts(doc, node.id);
     for &wid in &node.widgets {
-        // Widget xoay (/MK /R ≠ 0): chưa hỗ trợ → để viewer tự dựng.
-        let rot = mk_of(doc, wid).and_then(|m| m.get(b"R").ok()).and_then(|o| o.as_i64().ok()).unwrap_or(0);
-        if rot % 360 != 0 {
+        // Widget xoay (/MK /R = 90/180/270, trang landscape /Rotate): AP dựng ở hệ "hiển thị" (đứng) rồi
+        // /Matrix xoay về /Rect — đúng cách Acrobat làm. Góc lạ (không bội 90) → để viewer tự dựng.
+        let rot = mk_of(doc, wid).and_then(|m| m.get(b"R").ok()).and_then(|o| o.as_i64().ok()).unwrap_or(0).rem_euclid(360);
+        if rot % 90 != 0 {
             return false;
         }
-        let st = widget_style(doc, node.id, wid);
+        let mut st = widget_style(doc, node.id, wid);
+        // (wu, hu) = kích thước /Rect (user-space); st.w/h = kích thước hộp ĐỨNG khi vẽ.
+        let (wu, hu) = (st.w, st.h);
+        if rot == 90 || rot == 270 {
+            std::mem::swap(&mut st.w, &mut st.h);
+        }
+        let matrix: Option<[f32; 6]> = match rot {
+            90 => Some([0.0, 1.0, -1.0, 0.0, wu, 0.0]),
+            180 => Some([-1.0, 0.0, 0.0, -1.0, wu, hu]),
+            270 => Some([0.0, -1.0, 1.0, 0.0, 0.0, hu]),
+            _ => None,
+        };
         let mut ap = Dictionary::new();
         match kind {
             FieldKind::Text | FieldKind::Combo => {
@@ -731,6 +743,22 @@ pub(crate) fn regen_field(doc: &mut Document, acro: ObjectId, fonts: &mut ApFont
             }
             FieldKind::Unknown => return false,
         }
+        if let Some(m) = matrix {
+            // Gắn /Matrix cho mọi Form XObject vừa dựng (N/D, kể cả bảng trạng thái checkbox).
+            let mut xs: Vec<ObjectId> = Vec::new();
+            for (_, v) in ap.iter() {
+                match v {
+                    Object::Reference(id) => xs.push(*id),
+                    Object::Dictionary(d) => xs.extend(d.iter().filter_map(|(_, o)| o.as_reference().ok())),
+                    _ => {}
+                }
+            }
+            for id in xs {
+                if let Ok(Object::Stream(s)) = doc.get_object_mut(id) {
+                    s.dict.set("Matrix", Object::Array(m.iter().map(|v| Object::Real(*v)).collect()));
+                }
+            }
+        }
         if let Ok(w) = doc.get_object_mut(wid).and_then(Object::as_dict_mut) {
             w.set("AP", Object::Dictionary(ap));
         }
@@ -758,8 +786,14 @@ fn set_need_appearances(doc: &mut Document, acro: ObjectId, v: bool) {
 /// Sau khi dựng AP cho các field đã đổi: nếu tài liệu đang dựa vào
 /// NeedAppearances, dựng nốt field thiếu AP rồi tắt cờ (mọi viewer hiển thị
 /// giống nhau); dựng hỏng field nào thì giữ cờ.
-fn finalize_appearances(doc: &mut Document, acro: ObjectId, fonts: &mut ApFonts, done: &BTreeSet<ObjectId>) {
+fn finalize_appearances(doc: &mut Document, acro: ObjectId, fonts: &mut ApFonts, done: &BTreeSet<ObjectId>, failed: bool) {
+    // `failed` = có field mà `regen_field` KHÔNG dựng được AP (widget xoay /MK /R…): /V đã đổi
+    // nhưng AP cũ còn nguyên → PDFium/Foxit vẫn vẽ giá trị CŨ. Phải bật NeedAppearances để viewer
+    // tự dựng lại, kể cả khi tài liệu trước đó không dùng cờ này (và không được tắt cờ ở cuối).
     if !need_appearances(doc) {
+        if failed {
+            set_need_appearances(doc, acro, true);
+        }
         return;
     }
     let mut ok = true;
@@ -774,7 +808,7 @@ fn finalize_appearances(doc: &mut Document, acro: ObjectId, fonts: &mut ApFonts,
             ok &= regen_field(doc, acro, fonts, &node);
         }
     }
-    set_need_appearances(doc, acro, !ok);
+    set_need_appearances(doc, acro, !ok || failed);
 }
 
 // ---------- Điền ----------
@@ -900,16 +934,17 @@ pub(crate) fn fill_doc(doc: &mut Document, values: &[FillValue]) -> Result<usize
     let mut fonts = ApFonts::prepare(doc, acro)?;
     let lookup: HashMap<&str, &FillValue> = values.iter().map(|v| (v.name.as_str(), v)).collect();
     let mut done = BTreeSet::new();
+    let mut failed = false;
     let mut n = 0;
     for node in terminal_fields(doc) {
         let Some(fv) = lookup.get(node.name.as_str()) else { continue };
         if set_value(doc, &node, fv) {
-            regen_field(doc, acro, &mut fonts, &node);
+            failed |= !regen_field(doc, acro, &mut fonts, &node);
             done.insert(node.id);
             n += 1;
         }
     }
-    finalize_appearances(doc, acro, &mut fonts, &done);
+    finalize_appearances(doc, acro, &mut fonts, &done, failed);
     Ok(n)
 }
 
@@ -920,6 +955,7 @@ pub fn reset_form(input: &Path, output: &Path, names: &[String], clear: bool) ->
     let acro = ensure_acroform(&mut doc)?;
     let mut fonts = ApFonts::prepare(&mut doc, acro)?;
     let mut done = BTreeSet::new();
+    let mut failed = false;
     let mut n = 0;
     for node in terminal_fields(&doc) {
         if !names.is_empty() && !names.contains(&node.name) {
@@ -942,12 +978,12 @@ pub fn reset_form(input: &Path, output: &Path, names: &[String], clear: bool) ->
             },
         };
         if set_value(&mut doc, &node, &fv) {
-            regen_field(&mut doc, acro, &mut fonts, &node);
+            failed |= !regen_field(&mut doc, acro, &mut fonts, &node);
             done.insert(node.id);
             n += 1;
         }
     }
-    finalize_appearances(&mut doc, acro, &mut fonts, &done);
+    finalize_appearances(&mut doc, acro, &mut fonts, &done, failed);
     doc.prune_objects(); // bỏ AP cũ mồ côi (file không phình dần sau mỗi lần lưu)
     w.save(&mut doc, output)?;
     Ok(n)
@@ -1527,6 +1563,29 @@ fn create_one(doc: &mut Document, acro: ObjectId, spec: &FieldSpec) -> Result<(O
         }
     };
     apply_props(doc, field, widget, spec, spec.kind, true);
+    // Trang /Rotate 90/180/270 (kế thừa từ /Pages): widget phải có /MK /R = góc xoay trang, nếu không
+    // chữ trong ô nằm NGHIÊNG so với người xem (quay cùng trang). `regen_field` dựng AP theo /MK /R.
+    let page_rot = {
+        let mut cur = Some(page_id);
+        let mut rot = 0i64;
+        for _ in 0..32 {
+            let Some(id) = cur else { break };
+            let Some(d) = dict_of(doc, id) else { break };
+            if let Some(r) = d.get(b"Rotate").ok().map(|o| deref(doc, o)).and_then(|o| o.as_i64().ok()) {
+                rot = r.rem_euclid(360);
+                break;
+            }
+            cur = d.get(b"Parent").and_then(Object::as_reference).ok();
+        }
+        rot
+    };
+    if page_rot != 0 && page_rot % 90 == 0 {
+        if let Ok(w) = doc.get_object_mut(widget).and_then(Object::as_dict_mut) {
+            let mut mk = w.get(b"MK").ok().and_then(|o| o.as_dict().ok()).cloned().unwrap_or_default();
+            mk.set("R", Object::Integer(page_rot));
+            w.set("MK", Object::Dictionary(mk));
+        }
+    }
     if spec.kind == FieldKind::Signature {
         if let Ok(a) = doc.get_object_mut(acro).and_then(Object::as_dict_mut) {
             // SigFlags 1 = tài liệu có field chữ ký.
@@ -1653,17 +1712,18 @@ pub fn apply_form_changes(
     // 3. Điền.
     let lookup: HashMap<&str, &FillValue> = fills.iter().map(|v| (v.name.as_str(), v)).collect();
     let mut done = BTreeSet::new();
+    let mut failed = false;
     for node in terminal_fields(&doc) {
         let mut regen = node.widgets.iter().any(|w| touched.contains(w));
         if let Some(fv) = lookup.get(node.name.as_str()) {
             regen |= set_value(&mut doc, &node, fv);
         }
         if regen {
-            regen_field(&mut doc, acro, &mut fonts, &node);
+            failed |= !regen_field(&mut doc, acro, &mut fonts, &node);
             done.insert(node.id);
         }
     }
-    finalize_appearances(&mut doc, acro, &mut fonts, &done);
+    finalize_appearances(&mut doc, acro, &mut fonts, &done, failed);
     doc.prune_objects(); // bỏ AP cũ mồ côi (file không phình dần sau mỗi lần lưu)
     w.save(&mut doc, output)?;
     Ok(created)
