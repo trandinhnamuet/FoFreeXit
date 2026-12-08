@@ -1170,6 +1170,9 @@
 
   window.openSplitDialogEx = function () {
     if (!state.path) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     const n = state.pages.length;
     const src = state.origPath || state.path;
     const base = shortName(src).replace(/(\.pdf)+$/i, "");
@@ -1207,10 +1210,11 @@
     sync();
     q("#splBrowse").addEventListener("click", async () => {
       const d = await invoke("pick_dir");
-      if (d) q("#splDir").value = d;
+      if (d && current()) q("#splDir").value = d;
     });
     q("#splCancel").addEventListener("click", closeModal);
     q("#splOk").addEventListener("click", async () => {
+      if (!current()) { closeModal(); return; }
       const m = mode();
       const outDir = q("#splDir").value.trim();
       const baseName = (q("#splBase").value.trim() || base).replace(/[<>:"/\\|?*]/g, "_");
@@ -1220,18 +1224,18 @@
       if (m === "count") {
         const k = Math.floor(Number(q("#splCount").value));
         if (!(k >= 1)) { err(t("spl.errCount")); return; }
-        cmd = "organize_split"; args = { input: state.path, pagesPerFile: Math.min(k, 65535), outDir, baseName, password: null };
+        cmd = "organize_split"; args = { input: path, pagesPerFile: Math.min(k, 65535), outDir, baseName, password: null };
       } else if (m === "size") {
         const mb = Number(q("#splSize").value);
         if (!(mb > 0)) { err(t("spl.errSize")); return; }
-        cmd = "split_by_size"; args = { input: state.path, maxMb: mb, outDir, baseName };
+        cmd = "split_by_size"; args = { input: path, maxMb: mb, outDir, baseName };
       } else if (m === "bookmarks") {
-        cmd = "split_by_bookmarks"; args = { input: state.path, outDir, baseName };
+        cmd = "split_by_bookmarks"; args = { input: path, outDir, baseName };
       } else {
         const spec = q("#splRanges").value;
         const bad = checkRanges(spec, n);
         if (bad) { err(bad); return; }
-        cmd = "split_by_ranges"; args = { input: state.path, spec, outDir, baseName };
+        cmd = "split_by_ranges"; args = { input: path, spec, outDir, baseName };
       }
       const ok = q("#splOk");
       ok.disabled = true;
@@ -1239,9 +1243,11 @@
       $("status").textContent = t("spl.running");
       try {
         const outs = await invoke(cmd, args);
+        if (!current()) return;
         closeModal();
         $("status").textContent = t("orgx.splitDone", { n: outs.length, dir: outDir });
       } catch (e) {
+        if (!current()) return;
         err(t("orgx.err", { e }));
         ok.disabled = false;
         ok.textContent = t("orgx.splitOk");

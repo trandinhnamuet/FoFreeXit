@@ -124,3 +124,41 @@ test("bookmark discard confirmation cannot erase edits in a new PDF", async () =
   await discarding;
   assert.equal(changes, 0);
 });
+
+test("split dialog cannot split a PDF opened after the dialog was created", async () => {
+  const state = { path: "old.pdf", origPath: "old.pdf", pages: [{}, {}] };
+  const listeners = new Map();
+  const fields = new Map();
+  const q = (selector) => {
+    if (!fields.has(selector)) fields.set(selector, {
+      value: selector.includes("splMode") ? "count" : selector === "#splCount" ? "1" : "",
+      textContent: "",
+      addEventListener: (name, fn) => listeners.set(`${selector}:${name}`, fn),
+    });
+    return fields.get(selector);
+  };
+  let invoked = 0;
+  let closed = 0;
+  const context = {
+    window: {}, state,
+    bm: { tree: [] },
+    shortName: String,
+    dirOf: () => "outdir",
+    escapeHtml: String,
+    t: (key) => key,
+    openModal: () => ({ querySelector: q, querySelectorAll: () => [] }),
+    treeDirty: () => false,
+    closeModal: () => { closed++; },
+    invoke: () => { invoked++; return Promise.resolve(); },
+  };
+  const start = bookmarkSource.indexOf("  window.openSplitDialogEx = function () {");
+  const end = /\r?\n  };\r?\n/.exec(bookmarkSource.slice(start));
+  assert.ok(start >= 0 && end);
+  const splitSource = bookmarkSource.slice(start, start + end.index + end[0].indexOf("};") + 2);
+  runInNewContext("let documentLoadSeq = 0;\n" + splitSource, context);
+  context.window.openSplitDialogEx();
+  state.path = "new.pdf";
+  await listeners.get("#splOk:click")();
+  assert.equal(invoked, 0);
+  assert.equal(closed, 1);
+});
