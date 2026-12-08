@@ -95,6 +95,15 @@ jobs:
         shell: pwsh
         run: Copy-Item "app/src-tauri/target/release/fofreexit-app.exe" "FoFreeXit.exe"
 
+      # Kiểm thử ĐẦU-CUỐI trên chính bản exe sắp phát hành: bật app thật, điều
+      # khiển WebView2 qua DevTools, chạy các luồng chính rồi kiểm tra tệp kết
+      # quả. Bắt lỗi tích hợp mà test đơn vị không thấy (lệnh treo, đổi tham số
+      # làm giao diện gọi sai, hộp thoại đóng băng UI). Fail = không phát hành.
+      - name: Run end-to-end smoke test on the built app
+        run: node scripts/e2e/smoke.mjs "${{ github.workspace }}\FoFreeXit.exe"
+        env:
+          FOFREEXIT_QPDF_PATH: ${{ github.workspace }}\qpdf\bin\qpdf.exe
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
