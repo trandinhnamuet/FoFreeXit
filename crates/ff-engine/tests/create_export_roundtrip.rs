@@ -32,16 +32,13 @@ fn tmp(name: &str) -> PathBuf {
     p
 }
 
-/// Giải nén bằng `unzip` hệ thống (chắc chắn zip CHUẨN), trả thư mục.
+/// Giải nén gói Office mà không phụ thuộc công cụ có sẵn trên hệ điều hành.
 fn unzip(file: &Path, dir_name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(dir_name);
     let _ = std::fs::remove_dir_all(&dir);
-    let ok = std::process::Command::new("unzip")
-        .args(["-o", "-q", &file.to_string_lossy(), "-d", &dir.to_string_lossy()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    assert!(ok, "unzip phải giải được {file:?}");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(file).expect("mở gói Office"))
+        .expect("gói Office phải là ZIP hợp lệ");
+    archive.extract(&dir).expect("giải nén gói Office");
     dir
 }
 

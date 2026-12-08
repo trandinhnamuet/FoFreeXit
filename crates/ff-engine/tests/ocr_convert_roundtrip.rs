@@ -83,6 +83,10 @@ fn make_scanned_fixture(pdf: &pdfium_render::prelude::Pdfium, text: &str, out: &
 /// OCR tiếng Anh: PDF scan → lớp text ẩn → tìm/copy được chữ, hình ảnh giữ nguyên.
 #[test]
 fn ocr_makes_scanned_pdf_searchable_english() {
+    if ff_engine::find_tesseract().is_err() {
+        eprintln!("BỎ QUA: máy không có Tesseract OCR");
+        return;
+    }
     let pdf = pdfium();
     let scan = tmp("ff_ocr_scan_en.pdf");
     let out = tmp("ff_ocr_out_en.pdf");
@@ -104,6 +108,10 @@ fn ocr_makes_scanned_pdf_searchable_english() {
 /// OCR tiếng Việt: nhận dạng đúng dấu.
 #[test]
 fn ocr_vietnamese_diacritics() {
+    if ff_engine::find_tesseract().is_err() {
+        eprintln!("BỎ QUA: máy không có Tesseract OCR");
+        return;
+    }
     let pdf = pdfium();
     let scan = tmp("ff_ocr_scan_vi.pdf");
     let out = tmp("ff_ocr_out_vi.pdf");
@@ -149,15 +157,12 @@ fn export_docx_basic_layout() {
     ff_engine::export_docx(&pdf, &sample(), &out, None).expect("export docx");
     let bytes = std::fs::read(&out).expect("đọc docx");
     assert_eq!(&bytes[..4], b"PK\x03\x04", "docx phải là zip");
-    // Giải nén bằng unzip hệ thống để chắc là zip CHUẨN.
+    // Giải nén bằng thư viện ZIP để chạy được trên mọi hệ điều hành.
     let dir = std::env::temp_dir().join("ff_docx_extract");
     let _ = std::fs::remove_dir_all(&dir);
-    let ok = std::process::Command::new("unzip")
-        .args(["-o", "-q", &out.to_string_lossy(), "-d", &dir.to_string_lossy()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    assert!(ok, "unzip phải giải được docx");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).expect("mở docx"))
+        .expect("docx phải là ZIP hợp lệ");
+    archive.extract(&dir).expect("giải nén docx");
     let doc = std::fs::read_to_string(dir.join("word/document.xml")).expect("document.xml");
     assert!(doc.contains("Page one"), "text trang 1 trong docx");
     assert!(doc.contains(r#"<w:br w:type="page"/>"#), "có ngắt trang giữa các trang");

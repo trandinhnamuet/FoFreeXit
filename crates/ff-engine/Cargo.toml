@@ -45,3 +45,4 @@ serde = { version = "1", features = ["derive"] }
 [dev-dependencies]
 # Dựng PDF fixture (Form XObject...) trong integration test.
 lopdf = "0.36"
+zip = { version = "2", default-features = false, features = ["deflate"] }
