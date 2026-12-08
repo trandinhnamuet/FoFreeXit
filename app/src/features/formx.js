@@ -1110,11 +1110,16 @@
 
   async function recognize() {
     if (!state.path) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const formSeq = FX.loadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq && FX.loadSeq === formSeq;
     const btn = $("fxRecognize");
     btn.disabled = true;
     actionMsg("formHint", t("fx.recognizing"));
     try {
-      const props = await invoke("formx_recognize", { path: state.path, pages: null });
+      const props = await invoke("formx_recognize", { path, pages: null });
+      if (!current()) return;
       if (!props.length) { actionMsg("formHint", t("fx.recogNone")); return; }
       FX.creates = FX.creates.filter((c) => !c.proposed);
       for (const p of props) {
@@ -1133,6 +1138,7 @@
       const first = props[0];
       if (first && !state.visible.has(first.pageIndex)) goToPage(first.pageIndex);
     } catch (e) {
+      if (!current()) return;
       actionMsg("formHint", t("fx.err", { e }));
     } finally {
       btn.disabled = false;

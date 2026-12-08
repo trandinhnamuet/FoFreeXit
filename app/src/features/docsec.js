@@ -184,6 +184,9 @@
 
   function openSearchRedact() {
     if (!needDoc()) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     const s = srLast;
     const box = openWide(esc(t("ds.srTitle")), `
       <div class="ds-sr">
@@ -274,6 +277,7 @@
       syncSel();
     });
     async function find() {
+      if (!current()) { if (box.isConnected) closeModal(); return; }
       const err = q("dsSrErr");
       err.textContent = "";
       const spec = { terms: [], regex: null, patterns: [], matchCase: q("dsSrCase").checked, wholeWord: false, pages: [] };
@@ -304,13 +308,14 @@
       q("dsSrCount").textContent = t("ds.searching");
       q("dsSrResults").innerHTML = "";
       try {
-        hits = await invoke("redact_search", { input: state.path, spec, password: null });
+        hits = await invoke("redact_search", { input: path, spec, password: null });
+        if (!current()) { if (box.isConnected) closeModal(); return; }
         if (!q("dsSrResults")) return; // hộp thoại đã đóng
         render();
       } catch (e) {
-        if (q("dsSrErr")) { err.textContent = t("ds.err", { e }); q("dsSrCount").textContent = t("ds.srNone"); }
+        if (current() && q("dsSrErr")) { err.textContent = t("ds.err", { e }); q("dsSrCount").textContent = t("ds.srNone"); }
       } finally {
-        if (q("dsSrFind")) q("dsSrFind").disabled = false;
+        if (current() && q("dsSrFind")) q("dsSrFind").disabled = false;
       }
     }
     q("dsSrFind").addEventListener("click", find);
@@ -319,6 +324,7 @@
     });
     q("dsSrClose").addEventListener("click", closeModal);
     q("dsSrMark").addEventListener("click", () => {
+      if (!current()) { if (box.isConnected) closeModal(); return; }
       const sel = selected();
       const pages = new Set();
       let n = 0;
