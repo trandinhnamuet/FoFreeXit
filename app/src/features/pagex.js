@@ -10,6 +10,10 @@
   const PAGE_FORMATS = ["{page}", "Page {page}", "{page} of {total}", "Page {page} of {total}", "{page}/{total}", "Trang {page}", "Trang {page}/{total}"];
   const DATE_FORMATS = ["dd/mm/yyyy", "mm/dd/yyyy", "yyyy-mm-dd", "dd.mm.yyyy", "d/m/yy"];
   const PREVIEW_W = 360;
+  // escapeHtml của main.js không escape dấu nháy kép → chèn vào value="…" / title="…" thì chữ
+  // người dùng đã lưu (vd. đầu trang `"Mật"`, tiền tố Bates) hiện lại bị CỤT ở dấu `"` và lần
+  // bấm Áp dụng kế tiếp ghi đè mất phần sau.
+  const escAttr = (v) => escapeHtml(String(v == null ? "" : v)).replace(/"/g, "&quot;");
 
   // ---------- tiện ích ----------
   function loadPrefs(key, def) {
@@ -141,7 +145,7 @@
         <div class="radiorow">
           <label><input type="radio" name="pmRange" value="all" ${p.range ? "" : "checked"}> ${t("pagex.allPages")}</label>
           <label><input type="radio" name="pmRange" value="range" ${p.range ? "checked" : ""}> ${t("pagex.pagesLabel")}</label>
-          <input type="text" id="pmRangeTxt" class="pm-range" value="${escapeHtml(p.range || "")}" placeholder="${t("pagex.rangePh")}">
+          <input type="text" id="pmRangeTxt" class="pm-range" value="${escAttr(p.range || "")}" placeholder="${t("pagex.rangePh")}">
         </div>
         <div class="row pm-inline"><label>${t("pagex.subset")}</label>
           <select id="pmSubset">
@@ -473,12 +477,12 @@
             <div class="pm-slots">
               <span></span><span class="pm-colh">${t("pagex.align.left")}</span><span class="pm-colh">${t("pagex.align.center")}</span><span class="pm-colh">${t("pagex.align.right")}</span>
               <span class="pm-rowh">${t("pagex.hf.header")}</span>
-              ${SLOTS.slice(0, 3).map(([k]) => `<input type="text" id="pmS_${k}" value="${escapeHtml(p[k])}">`).join("")}
+              ${SLOTS.slice(0, 3).map(([k]) => `<input type="text" id="pmS_${k}" value="${escAttr(p[k])}">`).join("")}
               <span class="pm-rowh">${t("pagex.hf.footer")}</span>
-              ${SLOTS.slice(3).map(([k]) => `<input type="text" id="pmS_${k}" value="${escapeHtml(p[k])}">`).join("")}
+              ${SLOTS.slice(3).map(([k]) => `<input type="text" id="pmS_${k}" value="${escAttr(p[k])}">`).join("")}
             </div>
             <div class="row pm-inline">
-              <select id="pmPageFmt">${PAGE_FORMATS.map((f) => `<option value="${escapeHtml(f)}" ${f === p.pageFmt ? "selected" : ""}>${escapeHtml(f.replace("{page}", "1").replace("{total}", "n"))}</option>`).join("")}</select>
+              <select id="pmPageFmt">${PAGE_FORMATS.map((f) => `<option value="${escAttr(f)}" ${f === p.pageFmt ? "selected" : ""}>${escapeHtml(f.replace("{page}", "1").replace("{total}", "n"))}</option>`).join("")}</select>
               <button type="button" id="pmInsPage"><i data-icon="plus"></i>${t("pagex.hf.insPage")}</button>
             </div>
             <div class="row pm-inline">
@@ -567,8 +571,8 @@
           </fieldset>
           <fieldset class="pm-set"><legend>${t("pagex.bates.format")}</legend>
             <div class="pm-grid4">
-              <label>${t("pagex.bates.prefix")}</label><input type="text" id="pmPrefix" value="${escapeHtml(p.prefix)}">
-              <label>${t("pagex.bates.suffix")}</label><input type="text" id="pmSuffix" value="${escapeHtml(p.suffix)}">
+              <label>${t("pagex.bates.prefix")}</label><input type="text" id="pmPrefix" value="${escAttr(p.prefix)}">
+              <label>${t("pagex.bates.suffix")}</label><input type="text" id="pmSuffix" value="${escAttr(p.suffix)}">
               <label>${t("pagex.bates.start")}</label><input type="number" id="pmBStart" value="${p.start}" min="0" class="pm-num">
               <label>${t("pagex.bates.digits")}</label><input type="number" id="pmDigits" value="${p.digits}" min="1" max="15" class="pm-num">
             </div>
@@ -579,7 +583,7 @@
           </fieldset>
           ${textAndMarginSection(p)}
           <fieldset class="pm-set" id="pmOutSet"><legend>${t("pagex.bates.output")}</legend>
-            <div class="row pm-inline"><label>${t("pagex.bates.nameSuffix")}</label><input type="text" id="pmNameSuffix" value="${escapeHtml(p.nameSuffix)}"></div>
+            <div class="row pm-inline"><label>${t("pagex.bates.nameSuffix")}</label><input type="text" id="pmNameSuffix" value="${escAttr(p.nameSuffix)}"></div>
             <p class="status">${t("pagex.bates.outputNote")}</p>
           </fieldset>
           <label class="pm-chk pm-replace"><input type="checkbox" id="pmReplace" ${update ? "checked" : ""}> ${t("pagex.replaceBates")}</label>
@@ -594,7 +598,7 @@
     bindColor(box, "pmColor", () => color, (c) => { color = c; });
     function renderFiles() {
       q("#pmFiles").innerHTML = files.length ? files.map((f, i) =>
-        `<div class="pm-file"><span class="pm-fi">${i + 1}.</span><span class="pm-fn" title="${escapeHtml(f.name)}">${escapeHtml(shortName(f.name))}${f.current ? ` <em class="muted">(${t("pagex.bates.current")})</em>` : ""}</span>` +
+        `<div class="pm-file"><span class="pm-fi">${i + 1}.</span><span class="pm-fn" title="${escAttr(f.name)}">${escapeHtml(shortName(f.name))}${f.current ? ` <em class="muted">(${t("pagex.bates.current")})</em>` : ""}</span>` +
         `<button type="button" data-up="${i}" ${i === 0 ? "disabled" : ""} data-i18n-title="orgx.moveUp"><i data-icon="chevron-up"></i></button>` +
         `<button type="button" data-down="${i}" ${i === files.length - 1 ? "disabled" : ""} data-i18n-title="orgx.moveDown"><i data-icon="chevron-down"></i></button>` +
         `<button type="button" data-rm="${i}" data-i18n-title="orgx.remove"><i data-icon="win-close"></i></button></div>`).join("")

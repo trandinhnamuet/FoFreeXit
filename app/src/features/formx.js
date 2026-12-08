@@ -40,6 +40,10 @@
   document.body.classList.toggle("fx-hl", FX.hl);
 
   const sc = () => PT_PER_PX * state.zoom;
+  // escapeHtml của main.js KHÔNG escape dấu nháy kép → chèn vào value="..." thì tên /
+  // tooltip / giá trị / caption có `"` (PDF độc hại hoặc người dùng gõ) thoát khỏi thuộc
+  // tính: chèn được onfocus=… (XSS) và, kể cả vô hại, ô Thuộc tính hiện giá trị bị cụt.
+  const escAttr = (v) => escapeHtml(String(v == null ? "" : v)).replace(/"/g, "&quot;");
   const typingTarget = (el) => el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
   const modalOpen = () => !$("modalOverlay").classList.contains("hidden");
   const kindLabel = (k) => t("fx.kind." + (KINDS.includes(k) ? k : "text"));
@@ -197,10 +201,14 @@
     positionLayer(l, idx);
   }
 
+  // Rect widget [l,b,r,t] (PDF CHƯA xoay) → khung CSS của slot trang ĐANG HIỂN THỊ.
+  // Phải qua pdfRectToView (áp /Rotate + gốc CropBox): công thức cũ `H - top` chỉ
+  // đúng với trang xoay 0 gốc (0,0) → ô điền / khung sửa trường nằm sai chỗ trên
+  // trang xoay hoặc crop, còn rect lưu xuống file thì đúng chỗ khác.
   function rectCss(idx, r) {
     const s = sc();
-    const H = state.pages[idx].heightPt;
-    return { left: r[0] * s, top: (H - r[3]) * s, width: (r[2] - r[0]) * s, height: (r[3] - r[1]) * s };
+    const v = pdfRectToView(state.pages[idx], { left: r[0], bottom: r[1], right: r[2], top: r[3] });
+    return { left: v.x * s, top: v.y * s, width: v.w * s, height: v.h * s };
   }
 
   function positionLayer(l, idx) {
@@ -253,7 +261,7 @@
   function styleFill(wrap, w, s, c) {
     const ctl = wrap._ctl;
     if (!ctl) return;
-    const hPt = w.rect[3] - w.rect[1];
+    const hPt = c.height / s; // chiều cao NHÌN THẤY (trang xoay 90/270 thì là bề rộng rect)
     const fs = autoFont(w, hPt) * s;
     const bw = (w.borderColor ? Math.max(w.borderWidth, 0) : 0) * s;
     ctl.style.fontSize = fs + "px";
@@ -632,28 +640,33 @@
     const x0 = e.clientX, y0 = e.clientY;
     let moved = false;
     let cur = r0;
+    // Tính trong KHÔNG GIAN VIEW (tay nắm nw/ne/sw/se là góc NHÌN THẤY, y hướng
+    // xuống) rồi đổi về rect PDF chưa xoay — trên trang xoay 90/180/270 'trái' của
+    // view không phải left của PDF nên công thức cũ kéo sai cạnh / sai chiều.
+    const vr = pdfRectToView(P, { left: r0[0], bottom: r0[1], right: r0[2], top: r0[3] });
     const onMove = (ev) => {
       const dx = (ev.clientX - x0) / s;
-      const dy = -(ev.clientY - y0) / s;
+      const dy = (ev.clientY - y0) / s;
       if (!moved && Math.abs(ev.clientX - x0) + Math.abs(ev.clientY - y0) < 3) return;
       moved = true;
-      let [l, b, r, tp] = r0;
-      if (!handle) { l += dx; r += dx; b += dy; tp += dy; }
+      let l = vr.x, tp = vr.y, r = vr.x + vr.w, b = vr.y + vr.h; // view: tp = cạnh trên, b = cạnh dưới
+      if (!handle) { l += dx; r += dx; tp += dy; b += dy; }
       else {
-        if (handle.includes("w")) l = Math.min(l + dx, r - 6);
-        if (handle.includes("e")) r = Math.max(r + dx, l + 6);
-        if (handle.includes("s")) b = Math.min(b + dy, tp - 6);
-        if (handle.includes("n")) tp = Math.max(tp + dy, b + 6);
+        if (handle.includes("w")) l = Math.min(vr.x + dx, r - 6);
+        if (handle.includes("e")) r = Math.max(vr.x + vr.w + dx, l + 6);
+        if (handle.includes("n")) tp = Math.min(vr.y + dy, b - 6);
+        if (handle.includes("s")) b = Math.max(vr.y + vr.h + dy, tp + 6);
       }
-      // Giữ trong trang.
-      const w = r - l, h = tp - b;
+      // Giữ trong trang (khung hiển thị widthPt × heightPt).
+      const w = r - l, h = b - tp;
       if (!handle) {
         if (l < 0) { l = 0; r = w; }
         if (r > P.widthPt) { r = P.widthPt; l = r - w; }
-        if (b < 0) { b = 0; tp = h; }
-        if (tp > P.heightPt) { tp = P.heightPt; b = tp - h; }
+        if (tp < 0) { tp = 0; b = h; }
+        if (b > P.heightPt) { b = P.heightPt; tp = b - h; }
       }
-      cur = [l, b, r, tp];
+      const pr = viewRectToPdf(P, l, tp, r, b);
+      cur = [pr.left, pr.bottom, pr.right, pr.top];
       const el = layerOf(idx, false) && [...layerOf(idx, false).children].find((n) => n.dataset.key === it.key);
       if (el) {
         const c = rectCss(idx, cur);
@@ -804,14 +817,16 @@
     if (!kind) return;
     const s = sc();
     const P = state.pages[d.idx];
-    let l = Math.min(d.x0, d.x1) / s, r = Math.max(d.x0, d.x1) / s;
-    let top = P.heightPt - Math.min(d.y0, d.y1) / s, bottom = P.heightPt - Math.max(d.y0, d.y1) / s;
-    if (r - l < 4 || top - bottom < 4) {
+    // Khung kéo ở không gian VIEW (px từ góc trên-trái slot) → rect PDF chưa xoay.
+    let vx0 = Math.min(d.x0, d.x1) / s, vx1 = Math.max(d.x0, d.x1) / s;
+    let vy0 = Math.min(d.y0, d.y1) / s, vy1 = Math.max(d.y0, d.y1) / s;
+    if (vx1 - vx0 < 4 || vy1 - vy0 < 4) {
       const [w, h] = DEF_SIZE[kind];
-      l = d.x0 / s; top = P.heightPt - d.y0 / s;
-      r = Math.min(P.widthPt, l + w); bottom = Math.max(0, top - h);
+      vx0 = d.x0 / s; vy0 = d.y0 / s;
+      vx1 = Math.min(P.widthPt, vx0 + w); vy1 = Math.min(P.heightPt, vy0 + h);
     }
-    const rect = [l, bottom, r, top].map((v) => Math.round(v * 100) / 100);
+    const pr = viewRectToPdf(P, vx0, vy0, vx1, vy1);
+    const rect = [pr.left, pr.bottom, pr.right, pr.top].map((v) => Math.round(v * 100) / 100);
     const key = "new:" + FX.seq++;
     FX.creates.push({ key, spec: defaultSpec(kind, d.idx, rect), proposed: false });
     setArm(null);
@@ -857,7 +872,7 @@
     const k = sp.kind;
     const isText = k === "text" || k === "date";
     const hasFont = isText || k === "combo" || k === "list" || k === "button";
-    const opt = (v, label, cur) => `<option value="${escapeHtml(String(v))}" ${String(v) === String(cur) ? "selected" : ""}>${escapeHtml(label)}</option>`;
+    const opt = (v, label, cur) => `<option value="${escAttr(String(v))}" ${String(v) === String(cur) ? "selected" : ""}>${escapeHtml(label)}</option>`;
     const sizes = [0, 6, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24];
     const colorRow = (id, label, c, allowNone) => `
       <div><label>${label}</label><div class="fx-color">
@@ -867,7 +882,7 @@
 
     let options = "";
     if (isText) {
-      options += `<label>${t("fx.p.defaultValue")}</label>${sp.multiline ? `<textarea id="fxpVal" rows="3">${escapeHtml(sp.value)}</textarea>` : `<input type="text" id="fxpVal" value="${escapeHtml(sp.value)}">`}`;
+      options += `<label>${t("fx.p.defaultValue")}</label>${sp.multiline ? `<textarea id="fxpVal" rows="3">${escapeHtml(sp.value)}</textarea>` : `<input type="text" id="fxpVal" value="${escAttr(sp.value)}">`}`;
       if (k === "date") {
         options += `<label>${t("fx.p.dateFormat")}</label><select id="fxpDate">${[...new Set([sp.dateFormat || "dd/mm/yyyy", ...DATE_FORMATS])].map((f) => opt(f, f, sp.dateFormat)).join("")}</select>`;
       } else {
@@ -879,7 +894,7 @@
       }
       options += `<label>${t("fx.p.maxLen")}</label><input type="number" id="fxpMax" min="0" value="${sp.maxLen || 0}">`;
     } else if (k === "checkbox" || k === "radio") {
-      options += `<label>${t("fx.p.exportValue")}</label><input type="text" id="fxpExport" value="${escapeHtml(sp.exportValue)}">
+      options += `<label>${t("fx.p.exportValue")}</label><input type="text" id="fxpExport" value="${escAttr(sp.exportValue)}">
         <label>${t("fx.p.checkStyle")}</label><select id="fxpStyle">${Object.keys(MARKS).map((s) => opt(s, `${MARKS[s]}  ${t("fx.style." + s)}`, sp.checkStyle || (k === "radio" ? "circle" : "check"))).join("")}</select>
         <div class="fx-checks"><label class="fx-inl"><input type="checkbox" id="fxpChecked" ${sp.checked ? "checked" : ""}> ${t("fx.p.checkedDefault")}</label></div>`;
       if (k === "radio") options += `<p class="muted fx-note">${t("fx.p.radioNote")}</p>`;
@@ -893,9 +908,9 @@
           ? `<label class="fx-inl"><input type="checkbox" id="fxpEdit" ${sp.editable ? "checked" : ""}> ${t("fx.p.editable")}</label>`
           : `<label class="fx-inl"><input type="checkbox" id="fxpMultiSel" ${sp.multiSelect ? "checked" : ""}> ${t("fx.p.multiSelect")}</label>`}</div>`;
     } else if (k === "button") {
-      options += `<label>${t("fx.p.caption")}</label><input type="text" id="fxpCap" value="${escapeHtml(sp.caption)}">
+      options += `<label>${t("fx.p.caption")}</label><input type="text" id="fxpCap" value="${escAttr(sp.caption)}">
         <label>${t("fx.p.action")}</label><select id="fxpAct">${["none", "reset", "print", "url", "submit"].map((a) => opt(a, t("fx.act." + a), sp.action.kind)).join("")}</select>
-        <div id="fxpUrlRow"><label>${t("fx.p.url")}</label><input type="text" id="fxpUrl" value="${escapeHtml(sp.action.target || "")}" placeholder="https://"></div>`;
+        <div id="fxpUrlRow"><label>${t("fx.p.url")}</label><input type="text" id="fxpUrl" value="${escAttr(sp.action.target || "")}" placeholder="https://"></div>`;
     } else {
       options += `<p class="muted fx-note">${t("fx.p.sigNote")}</p>`;
     }
@@ -903,8 +918,8 @@
     const box = openModal(escapeHtml(t("fx.p.title", { kind: kindLabel(k) })), `
       <div class="fx-tabs"><button type="button" class="on" data-tab="g">${t("fx.p.tabGeneral")}</button><button type="button" data-tab="a">${t("fx.p.tabAppearance")}</button><button type="button" data-tab="o">${t("fx.p.tabOptions")}</button></div>
       <div class="fx-tab" data-tab="g">
-        <label>${t("fx.p.name")}</label><input type="text" id="fxpName" value="${escapeHtml(sp.name)}">
-        <label>${t("fx.p.tooltip")}</label><input type="text" id="fxpTip" value="${escapeHtml(sp.tooltip)}">
+        <label>${t("fx.p.name")}</label><input type="text" id="fxpName" value="${escAttr(sp.name)}">
+        <label>${t("fx.p.tooltip")}</label><input type="text" id="fxpTip" value="${escAttr(sp.tooltip)}">
         <div class="fx-checks">
           <label class="fx-inl"><input type="checkbox" id="fxpReq" ${sp.required ? "checked" : ""}> ${t("fx.p.required")}</label>
           <label class="fx-inl"><input type="checkbox" id="fxpRo" ${sp.readOnly ? "checked" : ""}> ${t("fx.p.readOnly")}</label>
@@ -1321,8 +1336,10 @@
       e.stopImmediatePropagation();
       const d = e.shiftKey ? 10 : 1;
       const r = itemRect(FX.sel).slice();
-      const dx = e.key === "ArrowLeft" ? -d : e.key === "ArrowRight" ? d : 0;
-      const dy = e.key === "ArrowUp" ? d : e.key === "ArrowDown" ? -d : 0;
+      // Phím mũi tên theo hướng NHÌN THẤY (view, y xuống) → độ dời PDF chưa xoay.
+      const vdx = e.key === "ArrowLeft" ? -d : e.key === "ArrowRight" ? d : 0;
+      const vdy = e.key === "ArrowUp" ? -d : e.key === "ArrowDown" ? d : 0;
+      const { dx, dy } = viewDeltaToPdf(state.pages[itemPage(FX.sel)], vdx, vdy);
       setItemRect(FX.sel, [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]);
       layoutPage(itemPage(FX.sel));
     } else if (e.key === "Enter") {

@@ -11,7 +11,9 @@
   const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (_) { return d; } };
   const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} };
   const modalOpen = () => !$("modalOverlay").classList.contains("hidden");
-  const esc = (s) => escapeHtml(String(s == null ? "" : s));
+  // Cũng escape dấu nháy kép: esc() được chèn vào value="…" / title="…" (tên trường chữ ký
+  // từ PDF, mật khẩu bước Batch…) — thiếu `"` thì thoát thuộc tính (XSS) / giá trị bị cụt.
+  const esc = (s) => escapeHtml(String(s == null ? "" : s)).replace(/"/g, "&quot;");
   const scaleOf = () => PT_PER_PX * state.zoom;
   const typingIn = (el) => el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
   const status = (msg) => { $("status").textContent = msg; };
@@ -700,6 +702,14 @@
     $("secHint").textContent = "";
     openDigitalSignDialog({ rect: sx.rect });
   });
+  // Khung ký người dùng kéo trên trang (pt, gốc TRÊN-trái của trang ĐANG HIỂN THỊ) → [left, bottom,
+  // right, top] ở điểm PDF CHƯA xoay mà engine (sign.rs) ghi thẳng vào /Rect. Công thức cũ
+  // `heightPt - top - h` chỉ đúng với trang xoay 0, gốc (0,0): trên trang xoay/crop chữ ký hiện
+  // sai chỗ (thậm chí ngoài trang).
+  function sigRectToPdf(p, r) {
+    const v = viewRectToPdf(p, r.x, r.top, r.x + r.w, r.top + r.h);
+    return [v.left, v.bottom, v.right, v.top];
+  }
   function drawSigRectPreview() {
     if (!sx.rect) return;
     const layer = fsLayer(sx.rect.page);
@@ -950,7 +960,7 @@
         const p = r ? state.pages[r.page] : null;
         appearance = {
           page: r ? r.page : 0,
-          rect: r ? [r.x, p.heightPt - r.top - r.h, r.x + r.w, p.heightPt - r.top] : [0, 0, 0, 0],
+          rect: r ? sigRectToPdf(p, r) : [0, 0, 0, 0],
           imageDataUrl: mode === "image" && sigImg ? sigImg.dataUrl : null,
           bigText: mode === "text" ? signerName() : "",
           lines: apLines(),
@@ -1189,6 +1199,22 @@
     });
   }
 
+  // Ghi chú thích chờ lưu ra tệp tạm để in; trả số mục đã ghi. Dùng cùng đường ghi với nút Lưu
+  // (annot_save) để hình vẽ mới (bút chì, ô, oval, đường, đa giác, con dấu...) và trả lời cũng
+  // được in. `apply_annotations` cũ chỉ nhận 6 loại markup nên gặp 1 hình vẽ là cả lệnh in lỗi
+  // "loại annotation không hỗ trợ".
+  async function writePendingAnnots(src, tmp) {
+    if (window.AnnotExt && AnnotExt.writePending) return AnnotExt.writePending(src, tmp);
+    const specs = state.annotSpecs.filter((s) => !s.ext).map((s) => ({
+      kind: s.kind, pageIndex: s.pageIndex, left: s.left, bottom: s.bottom, right: s.right, top: s.top,
+      quads: s.quads || [], color: [s.color[0], s.color[1], s.color[2], 255], contents: s.contents || null,
+      fontSize: s.fontSize || 14, bold: !!s.bold, italic: !!s.italic, underline: !!s.underline,
+    }));
+    if (!specs.length) return 0;
+    await invoke("apply_annotations", { input: src, output: tmp, specs });
+    return specs.length;
+  }
+
   async function runPrint(o, onProg, isCancelled) {
     printing = true;
     const root = $("printRoot");
@@ -1197,15 +1223,11 @@
     try {
       let src = state.path;
       // Chú thích chưa lưu cũng được in (như Foxit): ghi tạm ra file.
-      if (o.annots && state.annotSpecs.length) {
-        temp = await tempFilePath(`ff_print_${Date.now()}.pdf`);
-        const specs = state.annotSpecs.map((s) => ({
-          kind: s.kind, pageIndex: s.pageIndex, left: s.left, bottom: s.bottom, right: s.right, top: s.top,
-          quads: s.quads || [], color: [s.color[0], s.color[1], s.color[2], 255], contents: s.contents || null,
-          fontSize: s.fontSize || 14, bold: !!s.bold, italic: !!s.italic, underline: !!s.underline,
-        }));
-        await invoke("apply_annotations", { input: src, output: temp, specs });
-        src = temp;
+      if (o.annots && (state.annotSpecs.length || (window.AnnotExt && state.annotExisting && state.annotExisting.length))) {
+        const tmp = await tempFilePath(`ff_edit_print_${Date.now()}.pdf`);
+        temp = tmp;
+        const wrote = await writePendingAnnots(src, tmp);
+        if (wrote) src = tmp;
       }
       root.innerHTML = "";
       const rendered = [];
@@ -1267,6 +1289,7 @@
       root.innerHTML = "";
       for (const u of urls) URL.revokeObjectURL(u);
       printing = false;
+      if (temp) invoke("edit_cleanup", { paths: [temp] }).catch(() => {}); // tệp tạm in không còn cần
     }
   }
 

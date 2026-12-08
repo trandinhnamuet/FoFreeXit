@@ -603,7 +603,7 @@
       return result(out.text);
     } catch (e) {
       const msg = e && e.userMsg ? e.userMsg : String(e);
-      setLine("err", msg);
+      setLine("err", I18N.trErr(msg));
       return result("Error: " + msg, true);
     }
   }

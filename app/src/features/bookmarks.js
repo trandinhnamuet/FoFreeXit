@@ -699,6 +699,25 @@
   function hex(c) { return "#" + (c || [0, 0, 0]).map((v) => v.toString(16).padStart(2, "0")).join(""); }
   function unhex(h) { const m = /^#?([0-9a-f]{6})$/i.exec(h || ""); if (!m) return null; const v = parseInt(m[1], 16); return [(v >> 16) & 255, (v >> 8) & 255, v & 255]; }
 
+  // Đích mới từ biểu mẫu Thuộc tính. Bookmark mang action lạ (otherAction: Named /
+  // JavaScript / GoToR / Launch) KHÔNG có đích trang/URL mà UI hiểu được; hộp thoại
+  // vẫn hiện sẵn "Trang <hiện tại>" → nếu chỉ đổi chữ/đậm/nghiêng/màu mà vẫn áp đích
+  // từ biểu mẫu thì action gốc bị XOÁ và thay bằng "tới trang đang xem" (mất dữ liệu
+  // âm thầm). Biểu mẫu chưa bị chạm vào phần đích (untouched) → giữ nguyên đích cũ.
+  function destFromForm(n, f, N) {
+    if (n.otherAction && f.untouched) return { upd: {} };
+    if (f.url) {
+      const u = normalizeUrl(f.urlText);
+      if (!u) return { err: "lnk.errUrl" };
+      return { upd: { uri: u, pageIndex: null, top: null, left: null, zoom: null, fit: false, otherAction: null } };
+    }
+    const p = parseInt(f.pageText, 10);
+    if (!(p >= 1 && p <= N)) return { err: "lnk.errPage", n: N };
+    const fit = f.fit;
+    const samePage = n.pageIndex === p - 1;
+    return { upd: { uri: null, otherAction: null, pageIndex: p - 1, fit, top: fit || !samePage ? null : n.top, left: samePage ? n.left : null, zoom: samePage ? n.zoom : null } };
+  }
+
   function openProps(id) {
     const f = find(id);
     if (!f) return;
@@ -741,22 +760,17 @@
     };
     box.querySelectorAll('input[name="bmpKind"]').forEach((r) => r.addEventListener("change", sync));
     sync();
+    const destKey = () => JSON.stringify([q('input[name="bmpKind"]:checked').value, q("#bmpPage").value, q("#bmpView").value, q("#bmpUrl").value]);
+    const destInit = destKey();
     q("#bmpCancel").addEventListener("click", closeModal);
     q("#bmpOk").addEventListener("click", () => {
-      const url = q('input[name="bmpKind"]:checked').value === "url";
       const title = q("#bmpTitle").value.replace(/\s+/g, " ").trim() || t("bm.untitled");
-      let upd;
-      if (url) {
-        const u = normalizeUrl(q("#bmpUrl").value);
-        if (!u) { q("#bmpErr").textContent = t("lnk.errUrl"); return; }
-        upd = { uri: u, pageIndex: null, top: null, left: null, zoom: null, fit: false, otherAction: null };
-      } else {
-        const p = parseInt(q("#bmpPage").value, 10);
-        if (!(p >= 1 && p <= N)) { q("#bmpErr").textContent = t("lnk.errPage", { n: N }); return; }
-        const fit = q("#bmpView").value === "fit";
-        const samePage = n.pageIndex === p - 1;
-        upd = { uri: null, otherAction: null, pageIndex: p - 1, fit, top: fit || !samePage ? null : n.top, left: samePage ? n.left : null, zoom: samePage ? n.zoom : null };
-      }
+      const r = destFromForm(n, {
+        url: q('input[name="bmpKind"]:checked').value === "url", urlText: q("#bmpUrl").value,
+        pageText: q("#bmpPage").value, fit: q("#bmpView").value === "fit", untouched: destKey() === destInit,
+      }, N);
+      if (r.err) { q("#bmpErr").textContent = t(r.err, r.n != null ? { n: r.n } : undefined); return; }
+      const upd = r.upd;
       const col = unhex(q("#bmpColor").value);
       closeModal();
       change(() => Object.assign(n, upd, {

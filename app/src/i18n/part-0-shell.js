@@ -238,7 +238,7 @@ I18N.add("vi", {
   "ribbon.protect.sign": "Ký số",
   "ribbon.protect.signTip": "Ký số tài liệu bằng Digital ID",
   "ribbon.protect.verify": "Kiểm tra chữ ký",
-  "ribbon.protect.verifyTip": "Kiểm tra tính hợp lệ của chữ ký trong tệp",
+  "ribbon.protect.verifyTip": "Kiểm tra chữ ký trong tệp (tính nguyên vẹn và danh tính người ký)",
 
   // ribbon: Tools / Help
   "ribbon.tools.optimize": "Nén PDF",
@@ -490,7 +490,7 @@ I18N.add("en", {
   "ribbon.protect.sign": "Sign",
   "ribbon.protect.signTip": "Digitally sign the document with a Digital ID",
   "ribbon.protect.verify": "Verify Signatures",
-  "ribbon.protect.verifyTip": "Check the validity of signatures in the file",
+  "ribbon.protect.verifyTip": "Check the signatures in the file (integrity and signer identity)",
 
   // ribbon: Tools / Help
   "ribbon.tools.optimize": "Compress PDF",

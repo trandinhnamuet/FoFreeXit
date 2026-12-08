@@ -1277,7 +1277,9 @@ function hexToRgb(hex) {
 }
 function rgbCss(c) { return `rgb(${c[0]},${c[1]},${c[2]})`; }
 function escapeHtml(s) {
-  return s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  // Cả dấu nháy kép/đơn (dùng được trong thuộc tính value=…/title=… — PDF thù địch có thể
+  // chèn onfocus=…) và ép kiểu chuỗi để null/số không làm ném lỗi. Thực thể số cho mọi ký tự.
+  return String(s ?? "").replace(/[&<>\u0022\u0027]/g, (c) => "&#" + c.charCodeAt(0) + ";");
 }
 
 // Highlight/Underline/Strikeout bám theo TEXT đã chọn (như Foxit), không phải
@@ -4434,7 +4436,7 @@ async function openFillForm() {
 function openCreateFieldDialog() {
   const box = openModal(t("form.createTitle"), `
     <label>${t("form.fieldName")}</label>
-    <input type="text" id="nfName" placeholder="hoTen">
+    <input type="text" id="nfName" placeholder="${esc(t("form.fieldNamePh"))}">
     <label>${t("form.fieldType")}</label>
     <select id="nfKind">
       <option value="text">${t("form.typeTextOpt")}</option>

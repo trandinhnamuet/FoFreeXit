@@ -1492,7 +1492,7 @@ fn convert_tools_status() -> serde_json::Value {
 fn pick_office_file(app: tauri::AppHandle) -> Option<String> {
     app.dialog()
         .file()
-        .add_filter("Tài liệu Office", &["docx", "doc", "xlsx", "xls", "pptx", "ppt", "odt", "ods", "odp", "rtf"])
+        .add_filter("Office", &["docx", "doc", "xlsx", "xls", "pptx", "ppt", "odt", "ods", "odp", "rtf"])
         .blocking_pick_file()
         .map(|fp| fp.to_string())
 }
@@ -1513,7 +1513,7 @@ fn pick_save_as(app: tauri::AppHandle, ext: String, name: String) -> Option<Stri
 fn pick_save_data(app: tauri::AppHandle) -> Option<String> {
     app.dialog()
         .file()
-        .add_filter("Dữ liệu form", &["fdf", "csv"])
+        .add_filter("Form data", &["fdf", "csv"])
         .set_file_name("form-data.fdf")
         .blocking_save_file()
         .map(|fp| fp.to_string())
@@ -1636,7 +1636,7 @@ fn edit_cleanup(paths: Vec<String>) {
 fn pick_image(app: tauri::AppHandle) -> Option<String> {
     app.dialog()
         .file()
-        .add_filter("Ảnh", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+        .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
         .blocking_pick_file()
         .map(|fp| fp.to_string())
 }

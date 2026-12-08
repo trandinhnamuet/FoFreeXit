@@ -82,10 +82,12 @@
   function pdfAt(e) {
     const r = $("editImg").getBoundingClientRect();
     const p = state.pages[state.editPage];
+    // x,y = điểm PDF CHƯA xoay (qua viewToPdf: áp /Rotate + gốc CropBox) — công thức
+    // cũ `heightPt - y` sai trên trang xoay/crop.
+    const u = viewToPdf(p, (e.clientX - r.left) / state.editScale, (e.clientY - r.top) / state.editScale);
     return {
       cx: e.clientX - r.left, cy: e.clientY - r.top,
-      x: (e.clientX - r.left) / state.editScale,
-      y: p.heightPt - (e.clientY - r.top) / state.editScale,
+      x: u.ux, y: u.uy,
     };
   }
 
@@ -429,8 +431,9 @@
       svg.remove();
       X.suppressClick = true;
       setTimeout(() => { X.suppressClick = false; }, 0);
-      const ph = state.pages[state.editPage].heightPt;
-      const toPdf = (cx, cy) => [cx / s, ph - cy / s];
+      const pg = state.pages[state.editPage];
+      // CSS px (góc trên-trái ảnh trang ĐÃ xoay) → điểm PDF chưa xoay mà engine nhận.
+      const toPdf = (cx, cy) => { const u = viewToPdf(pg, cx / s, cy / s); return [u.ux, u.uy]; };
       let [x0, y0] = toPdf(a.cx, a.cy);
       let [x1, y1] = toPdf(b.cx, b.cy);
       const tiny = Math.hypot(b.cx - a.cx, b.cy - a.cy) < 4;
@@ -448,7 +451,10 @@
       }
       // Bấm không kéo: hình cỡ mặc định (như Foxit) tại điểm bấm.
       if (tiny) {
-        if (isLine) { x1 = x0 + 120; y1 = y0; } else { x1 = x0 + 100; y1 = y0 - 60; }
+        // Cỡ mặc định tính theo hướng NHÌN THẤY (phải/xuống) rồi mới đổi sang PDF.
+        const dxv = isLine ? 120 : 100;
+        const dyv = isLine ? 0 : 60;
+        [x1, y1] = toPdf(a.cx + dxv * s, a.cy + dyv * s);
       }
       disarm();
       const w = st.width || 0;
@@ -543,6 +549,9 @@
   function flipSel(horizontal) {
     const its = usable();
     if (!its.length) return;
+    // 'Lật ngang' là theo màn hình: trên trang xoay 90/270 trục ngang của màn hình
+    // là trục DỌC của PDF chưa xoay (engine lật theo PDF) → phải đổi chiều.
+    if (pageGeom(state.pages[state.editPage]).rot % 180 === 90) horizontal = !horizontal;
     const ops = [];
     for (const it of its) {
       const [cx, cy] = center(it.rect);
@@ -680,23 +689,31 @@
     const its = usable();
     if (its.length < 2) { hint(t("editx.needTwo")); return; }
     if ((mode === "distH" || mode === "distV") && its.length < 3) { hint(t("editx.needThree")); return; }
-    const bb = unionRect(its.map((i) => ({ rect: i.rect })));
-    const moves = new Map(); // rep → [dx, dy]
+    // Căn theo hướng NHÌN THẤY: đổi khung PDF → khung view (y đảo thành "lên") để
+    // dùng nguyên công thức bên dưới, rồi đổi độ dời về PDF ở cuối.
+    const pg = state.pages[state.editPage];
+    const view = new Map(its.map((i) => {
+      const v = pdfRectToView(pg, i.rect);
+      return [i.rep, { left: v.x, right: v.x + v.w, top: -v.y, bottom: -(v.y + v.h) }];
+    }));
+    its.forEach((i) => { i.vrect = view.get(i.rep); });
+    const bb = unionRect(its.map((i) => ({ rect: i.vrect })));
+    const moves = new Map(); // rep → [dx, dy] (view, y lên)
     if (mode === "distH" || mode === "distV") {
       const hz = mode === "distH";
-      const sorted = its.slice().sort((a, b) => (hz ? center(a.rect)[0] - center(b.rect)[0] : center(b.rect)[1] - center(a.rect)[1]));
+      const sorted = its.slice().sort((a, b) => (hz ? center(a.vrect)[0] - center(b.vrect)[0] : center(b.vrect)[1] - center(a.vrect)[1]));
       const size = (r) => (hz ? r.right - r.left : r.top - r.bottom);
-      const total = sorted.reduce((s, i) => s + size(i.rect), 0);
+      const total = sorted.reduce((s, i) => s + size(i.vrect), 0);
       const gap = ((hz ? bb.right - bb.left : bb.top - bb.bottom) - total) / (sorted.length - 1);
       let pos = hz ? bb.left : bb.top;
       for (const it of sorted) {
-        if (hz) { moves.set(it.rep, [pos - it.rect.left, 0]); pos += size(it.rect) + gap; }
-        else { moves.set(it.rep, [0, pos - it.rect.top]); pos -= size(it.rect) + gap; }
+        if (hz) { moves.set(it.rep, [pos - it.vrect.left, 0]); pos += size(it.vrect) + gap; }
+        else { moves.set(it.rep, [0, pos - it.vrect.top]); pos -= size(it.vrect) + gap; }
       }
     } else {
       const [bcx, bcy] = center(bb);
       for (const it of its) {
-        const r = it.rect;
+        const r = it.vrect;
         const [cx, cy] = center(r);
         const d = {
           left: [bb.left - r.left, 0], center: [bcx - cx, 0], right: [bb.right - r.right, 0],
@@ -708,7 +725,9 @@
     const ops = [];
     const expected = [];
     for (const it of its) {
-      const [dx, dy] = moves.get(it.rep) || [0, 0];
+      const [vdx, vdy] = moves.get(it.rep) || [0, 0];
+      // Độ dời view (y lên) → độ dời PDF chưa xoay.
+      const { dx, dy } = viewDeltaToPdf(pg, vdx, -vdy);
       expected.push({ kind: it.kind, rect: shiftRect(it.rect, dx, dy) });
       if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) continue;
       for (const i of it.runs) ops.push({ op: "transform", index: i, dx, dy, sx: 1, sy: 1 });
@@ -779,6 +798,8 @@
     const its = X.nudgeState ? X.nudgeState.items : usable();
     if (!its.length) { if (items().length) hint(t("editx.nestedSkip")); return; }
     const s = state.editScale;
+    // (dx,dy) là hướng NHÌN THẤY (phải / lên). Hộp trên màn hình dịch đúng như vậy;
+    // độ dời gửi engine phải đổi sang PDF chưa xoay (trang xoay: phím → trỏ sai trục).
     for (const it of its) {
       const b = boxFor(it.rep);
       if (b) {
@@ -786,9 +807,10 @@
         b.style.top = parseFloat(b.style.top) - dy * s + "px";
       }
     }
+    const pd = viewDeltaToPdf(state.pages[state.editPage], dx, -dy);
     const n = X.nudgeState || (X.nudgeState = { dx: 0, dy: 0, items: its, timer: 0 });
-    n.dx += dx;
-    n.dy += dy;
+    n.dx += pd.dx;
+    n.dy += pd.dy;
     clearTimeout(n.timer);
     // Gom các lần bấm liên tiếp thành 1 bước (1 lần áp + 1 bước undo).
     n.timer = setTimeout(() => {

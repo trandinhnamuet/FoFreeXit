@@ -2147,7 +2147,8 @@ fn verify_cms(
             certs.first().cloned().ok_or_else(|| fail("CMS thiếu certificate"))?
         }
     };
-    let signer = common_name(&cert).unwrap_or_else(|| "(không rõ)".into());
+    // Rỗng = không rõ; giao diện tự hiện chữ "không rõ" theo ngôn ngữ.
+    let signer = common_name(&cert).unwrap_or_default();
 
     // Digest KHÔNG hỗ trợ ⇒ không được rơi âm thầm về SHA-256 rồi báo nguyên vẹn.
     let alg = hash_alg(&signer_info.digest_alg.oid);

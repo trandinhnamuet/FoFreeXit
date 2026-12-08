@@ -278,10 +278,17 @@
   function stampLabel(st) {
     return st && st.label ? st.label : "";
   }
-  // SVG (chuỗi) của 1 item trên trang cao `H` pt.
-  function svgOf(it, H) {
+  // Điểm / khung PDF (CHƯA xoay) → px của slot trang ĐANG HIỂN THỊ. Phải đi qua
+  // pdfToView/pdfRectToView của main.js (áp /Rotate + gốc CropBox): công thức cũ
+  // `H - y` chỉ đúng với trang xoay 0 + MediaBox gốc (0,0) → trên trang xoay/crop
+  // hình vẽ hiện sai chỗ (còn toạ độ gửi engine từ cssToPdf thì đúng).
+  const ptPx = (p, pt) => { const v = pdfToView(p, pt[0], pt[1]); return [fmtN(v.x * scale()), fmtN(v.y * scale())]; };
+  const rectPx = (p, r) => { const v = pdfRectToView(p, r); const s = scale(); return { L: v.x * s, T: v.y * s, W: v.w * s, H: v.h * s }; };
+
+  // SVG (chuỗi) của 1 item trên trang `p` (state.pages[i]).
+  function svgOf(it, p) {
     const s = scale();
-    const P = (p) => [fmtN(p[0] * s), fmtN((H - p[1]) * s)];
+    const P = (pt) => ptPx(p, pt);
     const col = rgbCss(it.color || [0, 0, 0]);
     const w = Math.max(it.width == null ? 1 : it.width, 0);
     const sw = Math.max(w * s, 0.6);
@@ -289,10 +296,7 @@
     const fill = it.fill ? rgbCss(it.fill) : "none";
     const g = (inner) => `<g opacity="${op}">${inner}</g>`;
     const base = `stroke="${col}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round"`;
-    const L = it.left * s;
-    const T = (H - it.top) * s;
-    const W = (it.right - it.left) * s;
-    const Hh = (it.top - it.bottom) * s;
+    const { L, T, W, H: Hh } = rectPx(p, it);
     switch (it.kind) {
       case "rect":
       case "square": {
@@ -371,10 +375,7 @@
       case "squiggly": {
         const qs = it.quads && it.quads.length ? it.quads : [{ left: it.left, bottom: it.bottom, right: it.right, top: it.top }];
         return g(qs.map((q) => {
-          const x = q.left * s;
-          const y = (H - q.top) * s;
-          const qw = (q.right - q.left) * s;
-          const qh = (q.top - q.bottom) * s;
+          const { L: x, T: y, W: qw, H: qh } = rectPx(p, q);
           if (it.kind === "highlight") return `<rect x="${x}" y="${y}" width="${qw}" height="${qh}" fill="${col}" style="mix-blend-mode:multiply" opacity=".55"/>`;
           const ly = it.kind === "strikeout" ? y + qh / 2 : y + qh * 0.92;
           return `<line x1="${x}" y1="${ly}" x2="${x + qw}" y2="${ly}" stroke="${col}" stroke-width="${Math.max(qh / 14, 1)}"${it.kind === "squiggly" ? ' stroke-dasharray="3 2"' : ""}/>`;
@@ -390,12 +391,11 @@
     return `<rect x="${L}" y="${T}" width="${W}" height="${H}" fill="none" stroke="${rgbCss(it.color || [0, 0, 0])}" stroke-dasharray="4 3"/>`;
   }
   // HTML cho loại vẽ bằng DOM (text box / ghi chú có sẵn đã bị sửa).
-  function htmlOf(it, H) {
+  function htmlOf(it, p) {
     const s = scale();
-    const L = it.left * s;
-    const T = (H - it.top) * s;
+    const { L, T, W, H } = rectPx(p, it);
     if (it.kind === "freetext") {
-      return `<div class="ax-ftext" style="left:${L}px;top:${T}px;width:${(it.right - it.left) * s}px;height:${(it.top - it.bottom) * s}px;` +
+      return `<div class="ax-ftext" style="left:${L}px;top:${T}px;width:${W}px;height:${H}px;` +
         `color:${rgbCss(it.color)};font-size:${(it.fontSize || 12) * s}px">${esc(it.contents)}</div>`;
     }
     if (it.kind === "note") {
@@ -404,16 +404,17 @@
     return "";
   }
   // Vùng bắt chuột: nét thật (hình không tô) hoặc khung bao.
-  function hitOf(it, H) {
+  function hitOf(it, pg) {
     const s = scale();
-    const P = (p) => [fmtN(p[0] * s), fmtN((H - p[1]) * s)];
+    const P = (pt) => ptPx(pg, pt);
     const id = esc(it.xid || it.id);
     const sw = Math.max((it.width || 1) * s, 10);
     const stroke = `data-id="${id}" class="ax-hs" fill="none" stroke="transparent" stroke-width="${sw}" pointer-events="stroke"`;
-    const L = it.left * s;
-    const T = (H - it.top) * s;
-    const W = Math.max((it.right - it.left) * s, 6);
-    const Hh = Math.max((it.top - it.bottom) * s, 6);
+    const rp = rectPx(pg, it);
+    const L = rp.L;
+    const T = rp.T;
+    const W = Math.max(rp.W, 6);
+    const Hh = Math.max(rp.H, 6);
     const box = `<rect data-id="${id}" class="ax-hs" x="${L}" y="${T}" width="${W}" height="${Hh}" fill="transparent" pointer-events="all"/>`;
     if (it.fill && FILLABLE.includes(it.kind)) return box;
     switch (it.kind) {
@@ -447,16 +448,16 @@
       if (r.pageIndex !== idx || r.deleted || r.hiddenFlag) continue;
       items.push(r);
       if (visualDirty(r)) {
-        if (r.kind === "freetext" || r.kind === "note") html += htmlOf(r, p.heightPt);
-        else vis += svgOf(r, p.heightPt);
+        if (r.kind === "freetext" || r.kind === "note") html += htmlOf(r, p);
+        else vis += svgOf(r, p);
       }
     }
     for (const sp of state.annotSpecs) {
       if (sp.pageIndex !== idx || !sp.ext || sp.kind === "reply") continue;
       items.push(sp);
-      vis += svgOf(sp, p.heightPt);
+      vis += svgOf(sp, p);
     }
-    for (const it of items) hits += hitOf(it, p.heightPt);
+    for (const it of items) hits += hitOf(it, p);
     if (!items.length && !(X.draft && X.draft.idx === idx) && !(X.ghost && X.ghost.idx === idx)) {
       syncHidden(idx);
       return;
@@ -479,9 +480,10 @@
     if (sel && sel.pageIndex === idx && isOurs(sel)) {
       const box = document.createElement("div");
       box.className = "ax-selbox";
+      const sr = rectPx(p, sel);
       Object.assign(box.style, {
-        left: sel.left * s - 2 + "px", top: (p.heightPt - sel.top) * s - 2 + "px",
-        width: (sel.right - sel.left) * s + 4 + "px", height: (sel.top - sel.bottom) * s + 4 + "px",
+        left: sr.L - 2 + "px", top: sr.T - 2 + "px",
+        width: sr.W + 4 + "px", height: sr.H + 4 + "px",
       });
       box.addEventListener("mousedown", (ev) => onItemDown(ev, state.selectedId, "move"));
       box.addEventListener("dblclick", (ev) => { ev.stopPropagation(); ev.preventDefault(); openEditDialog(state.selectedId); });
@@ -532,10 +534,11 @@
     if (!img || !img.naturalWidth) return;
     const p = state.pages[r.pageIndex];
     const k = img.naturalWidth / p.widthPt;
-    const sx = Math.max(0, r.left * k);
-    const sy = Math.max(0, (p.heightPt - r.top) * k);
-    const sw = Math.max(1, (r.right - r.left) * k);
-    const sh = Math.max(1, (r.top - r.bottom) * k);
+    const rv = pdfRectToView(p, r); // ảnh render là trang ĐÃ xoay/crop → cắt theo khung view
+    const sx = Math.max(0, rv.x * k);
+    const sy = Math.max(0, rv.y * k);
+    const sw = Math.max(1, rv.w * k);
+    const sh = Math.max(1, rv.h * k);
     try {
       const c = document.createElement("canvas");
       c.width = Math.round(sw);
@@ -576,19 +579,17 @@
   function renderDraft() {
     const svg = draftSvg();
     if (!svg) return;
-    const H = state.pages[X.draft.idx].heightPt;
-    let out = svgOf(draftItem(), H);
+    const pg = state.pages[X.draft.idx];
+    let out = svgOf(draftItem(), pg);
     if (POLY_TOOLS.includes(X.draft.kind)) {
-      const s = scale();
-      out += X.draft.pts.map((p) => `<circle cx="${p[0] * s}" cy="${(H - p[1]) * s}" r="3" class="ax-vtx"/>`).join("");
+      out += X.draft.pts.map((p) => { const [cx, cy] = ptPx(pg, p); return `<circle cx="${cx}" cy="${cy}" r="3" class="ax-vtx"/>`; }).join("");
     }
     svg.innerHTML = out;
   }
   function renderGhost() {
     const svg = draftSvg();
     if (!svg || !X.ghost) return;
-    const H = state.pages[X.ghost.idx].heightPt;
-    svg.innerHTML = `<g opacity=".6">${svgOf(X.ghost.item, H)}</g>`;
+    svg.innerHTML = `<g opacity=".6">${svgOf(X.ghost.item, state.pages[X.ghost.idx])}</g>`;
   }
   function clearDraftSvg(idx) {
     const slot = state.slots[idx];
@@ -831,16 +832,27 @@
       pushUndo();
       if (it.existing) captureSnap(it);
     }
-    const dx = dxp / s;
-    const dy = -dyp / s;
+    // Tính trong KHÔNG GIAN VIEW (nw/ne/sw/se là góc trên-dưới-trái-phải NHÌN THẤY),
+    // rồi đổi về khung PDF chưa xoay: trên trang xoay 90/180/270 'trái' của view
+    // không phải 'left' của PDF nên công thức cũ kéo sai cạnh/sai chiều.
+    const pg = state.pages[it.pageIndex];
     const b = d.base;
-    const r = { left: b.left, bottom: b.bottom, right: b.right, top: b.top };
+    const vb = pdfRectToView(pg, b);
+    const dx = dxp / s;
+    const dy = dyp / s; // view: y hướng xuống
     const MIN = 4;
-    if (d.mode === "move") { r.left += dx; r.right += dx; r.bottom += dy; r.top += dy; }
-    if (d.mode.includes("w")) r.left = Math.min(b.left + dx, b.right - MIN);
-    if (d.mode.includes("e")) r.right = Math.max(b.right + dx, b.left + MIN);
-    if (d.mode.includes("n")) r.top = Math.max(b.top + dy, b.bottom + MIN);
-    if (d.mode.includes("s")) r.bottom = Math.min(b.bottom + dy, b.top - MIN);
+    let x0 = vb.x, y0 = vb.y, x1 = vb.x + vb.w, y1 = vb.y + vb.h;
+    if (d.mode === "move") { x0 += dx; x1 += dx; y0 += dy; y1 += dy; }
+    // Chuỗi "move" có chứa chữ 'e' → includes("e") cũng đúng: bản cũ kẹp mép phải
+    // về (trái cũ + 4) khi dời sang trái quá bề rộng hình, làm hình bị KÉO DÃN thay
+    // vì dời. Chỉ xét tay nắm khi KHÔNG phải dời.
+    else {
+      if (d.mode.includes("w")) x0 = Math.min(vb.x + dx, x1 - MIN);
+      if (d.mode.includes("e")) x1 = Math.max(vb.x + vb.w + dx, x0 + MIN);
+      if (d.mode.includes("n")) y0 = Math.min(vb.y + dy, y1 - MIN);
+      if (d.mode.includes("s")) y1 = Math.max(vb.y + vb.h + dy, y0 + MIN);
+    }
+    const r = viewRectToPdf(pg, x0, y0, x1, y1);
     mapGeom(it, b, r);
     drawAnnotsForPage(it.pageIndex);
   }
@@ -1145,7 +1157,7 @@
     const vp = $("viewport");
     if (slot && vp && !state.editMode) {
       const y = vp.scrollTop + slot.getBoundingClientRect().top - vp.getBoundingClientRect().top +
-        (state.pages[it.pageIndex].heightPt - it.top) * scale() - 80;
+        pdfRectToView(state.pages[it.pageIndex], it).y * scale() - 80;
       vp.scrollTo({ top: Math.max(0, y), behavior: "smooth" });
     } else {
       goToPage(it.pageIndex);
@@ -1333,12 +1345,11 @@
       stamp: s.stamp ? { name: s.stamp.name || "", label: s.stamp.label || "", sub: s.stamp.sub || null, image: s.stamp.image || null } : null,
     };
   }
-  async function save() {
-    const path = state.path;
-    const loadSeq = documentLoadSeq;
-    const current = () => state.path === path && documentLoadSeq === loadSeq;
-    finishEditing();
-    cancelDraft();
+  // Mọi thay đổi chú thích đang chờ, đúng dạng `annot_save` nhận. Dùng chung cho Lưu
+  // và In (Ctrl+P): trước đây In chỉ biết `apply_annotations` (chỉ highlight/underline/
+  // strikeout/square/freetext/note) nên chỉ cần có 1 hình vẽ mới (bút chì, ô, oval, đường,
+  // đa giác, con dấu, trả lời) là lệnh in báo "loại annotation không hỗ trợ".
+  function pendingPayload() {
     const specs = state.annotSpecs.filter((s) => !s.ext).map(markupDto);
     const shapes = state.annotSpecs.filter((s) => s.ext && s.kind !== "reply").map(shapeDto);
     const replies = [];
@@ -1353,7 +1364,15 @@
       if (r.deleted) deletes.push({ pageIndex: r.pageIndex, annotIndex: r.annotIndex, nm: r.nm });
       else { const u = updateOf(r); if (u) updates.push(u); }
     }
-    const n = specs.length + shapes.length + updates.length + deletes.length + replies.length;
+    return { specs, shapes, updates, deletes, replies, n: specs.length + shapes.length + updates.length + deletes.length + replies.length };
+  }
+  async function save() {
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
+    finishEditing();
+    cancelDraft();
+    const { n, specs, shapes, updates, deletes, replies } = pendingPayload();
     if (!n) return;
     const out = await invoke("pick_save_pdf");
     if (!out || !current()) return;
@@ -1410,7 +1429,19 @@
   refreshProps();
   initAuthor();
 
-  window.AnnotExt = { save, onDocLoaded, hiddenIndices, setSelectedProp };
+  window.AnnotExt = {
+    save, onDocLoaded, hiddenIndices, setSelectedProp,
+    // Ghi mọi chú thích chờ ra `output` (dùng để in): trả số mục đã ghi (0 = không có gì để ghi).
+    async writePending(input, output) {
+      const p = pendingPayload();
+      if (!p.n) return 0;
+      await invoke("annot_save", {
+        input, output, specs: p.specs, shapes: p.shapes, updates: p.updates, deletes: p.deletes, replies: p.replies,
+        author: X.author || null, date: pdfDateNow(),
+      });
+      return p.n;
+    },
+  };
   // Tài liệu đầu tiên có thể đã mở trước khi tệp này nạp.
   if (state.path) onDocLoaded();
   updateAnnotCount();
