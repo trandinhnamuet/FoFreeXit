@@ -37,7 +37,14 @@
   // Tài liệu đang xem (kể cả thay đổi tổ chức trang chưa lưu) — dùng làm đầu vào.
   async function baseInput() {
     if (!state.path) { status(t("pagex.openFirst")); return null; }
-    if (state.organizeMode && typeof materializeBaseInput === "function") return materializeBaseInput();
+    if (state.organizeMode && typeof materializeBaseInput === "function") {
+      const path = state.path;
+      const loadSeq = documentLoadSeq;
+      const base = await materializeBaseInput();
+      if (state.path === path && documentLoadSeq === loadSeq) return base;
+      if (base?.isTemp) invoke("edit_cleanup", { paths: [base.path] }).catch(() => {});
+      return null;
+    }
     return { path: state.path, isTemp: false, pageCount: state.pages.length };
   }
 
@@ -677,29 +684,35 @@
   async function removeMarks(kind) {
     const base = await baseInput();
     if (!base) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.path === path && documentLoadSeq === loadSeq;
     status(t("common.loading"));
     let counts;
     try {
       counts = await invoke("pagex_marks_scan", { input: base.path, password: null });
     } catch (e) {
-      status(t("pagex.err", { e }));
+      if (current()) status(t("pagex.err", { e }));
       return;
     }
+    if (!current()) return;
     const n = counts[COUNT_FIELD[kind]] || 0;
     status("");
     if (!n) { hint(t("pagex.none." + kind)); status(t("pagex.none." + kind)); return; }
     if (!(await confirmUnsavedAnnots())) return;
+    if (!current()) return;
     const ok = await confirmModal(t("pagex.remove.title." + kind), t("pagex.remove.confirm", { n }), t("pagex.menu.remove"));
-    if (!ok) return;
+    if (!ok || !current()) return;
     const out = await invoke("pick_save_pdf");
-    if (!out) return;
+    if (!out || !current()) return;
     status(t("common.loading"));
     try {
       await invoke("pagex_marks_remove", { input: base.path, kind, output: out, password: null });
+      if (!current()) return;
       await loadDocument(out);
       status(t("pagex.remove.done." + kind, { name: shortName(out) }));
     } catch (e) {
-      status(t("pagex.err", { e }));
+      if (current()) status(t("pagex.err", { e }));
     }
   }
 
