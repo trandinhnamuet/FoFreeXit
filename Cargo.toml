@@ -17,3 +17,7 @@ description = "FoFreeXit - open source PDF editor (Foxit alternative)"
 [workspace.dependencies]
 anyhow = "1"
 thiserror = "2"
+
+# Bản vá nom_locate: bỏ phép đếm xuống dòng O(offset) khiến lopdf nạp PDF lớn bậc hai (xem vendor/nom_locate/FOFREEXIT.md).
+[patch.crates-io]
+nom_locate = { path = "vendor/nom_locate" }
