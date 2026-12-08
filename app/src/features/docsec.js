@@ -446,6 +446,7 @@
     let ops = [];       // thay đổi chờ lưu
     let sel = null;     // key đang chọn
     let loadedFor = null;
+    let loadedSeq = -1;
     let seq = 0;
 
     function view() {
@@ -462,18 +463,22 @@
     function selected() { return view().find((a) => a.key === sel) || null; }
 
     async function reload() {
+      const p = state.path;
+      const loadSeq = documentLoadSeq;
+      const current = () => state.path === p && documentLoadSeq === loadSeq;
       ops = [];
       sel = null;
       base = [];
-      loadedFor = state.path;
+      loadedFor = p;
+      loadedSeq = loadSeq;
       render();
-      if (!state.path) return;
-      const p = state.path;
+      if (!p) return;
       try {
         const list = await invoke("attach_list", { input: p });
-        if (state.path !== p) return;
+        if (!current()) return;
         base = list;
       } catch (e) {
+        if (!current()) return;
         base = [];
         console.error(e);
       }
@@ -510,8 +515,10 @@
 
     async function add() {
       if (!state.path) return;
+      const p = state.path;
+      const loadSeq = documentLoadSeq;
       const files = await invoke("pick_files");
-      if (!files || !files.length) return;
+      if (!files || !files.length || state.path !== p || documentLoadSeq !== loadSeq) return;
       for (const f of files) {
         ops.push({ op: "add", path: f, name: shortName(f), description: "", tmpKey: "new:" + (++seq), size: null });
       }
@@ -522,25 +529,32 @@
     async function openSel() {
       const a = selected();
       if (!a || a.pending) return;
+      const p = state.path;
+      const loadSeq = documentLoadSeq;
       if (a.risky && !(await confirmModal(t("ds.atRiskyTitle"), t("ds.atRiskyMsg", { name: a.fileName }), t("ds.atOpenAnyway")))) return;
+      if (state.path !== p || documentLoadSeq !== loadSeq) return;
       try {
-        await invoke("attach_open", { input: state.path, key: a.key, fileName: a.fileName });
-        status(t("ds.atOpened", { name: a.fileName }));
-      } catch (e) { status(t("ds.err", { e })); }
+        await invoke("attach_open", { input: p, key: a.key, fileName: a.fileName });
+        if (state.path === p && documentLoadSeq === loadSeq) status(t("ds.atOpened", { name: a.fileName }));
+      } catch (e) { if (state.path === p && documentLoadSeq === loadSeq) status(t("ds.err", { e })); }
     }
     async function saveSel() {
       const a = selected();
       if (!a || a.pending) return;
+      const p = state.path;
+      const loadSeq = documentLoadSeq;
       const out = await invoke("pick_save_file", { name: a.fileName });
-      if (!out) return;
+      if (!out || state.path !== p || documentLoadSeq !== loadSeq) return;
       try {
-        await invoke("attach_extract", { input: state.path, key: a.key, output: out });
-        status(t("ds.atSaved", { file: shortName(out) }));
-      } catch (e) { status(t("ds.err", { e })); }
+        await invoke("attach_extract", { input: p, key: a.key, output: out });
+        if (state.path === p && documentLoadSeq === loadSeq) status(t("ds.atSaved", { file: shortName(out) }));
+      } catch (e) { if (state.path === p && documentLoadSeq === loadSeq) status(t("ds.err", { e })); }
     }
     function editDesc() {
       const a = selected();
       if (!a || a.pageIndex != null) return;
+      const p = state.path;
+      const loadSeq = documentLoadSeq;
       const box = openModal(esc(t("ds.atDescTitle")), `
         <p class="muted">${esc(a.fileName)}</p>
         <label>${esc(t("ds.atDescLabel"))}</label>
@@ -549,6 +563,7 @@
       box.querySelector("#dsAtDesc").value = a.description || "";
       box.querySelector("#dsAtDescCancel").addEventListener("click", closeModal);
       box.querySelector("#dsAtDescOk").addEventListener("click", () => {
+        if (state.path !== p || documentLoadSeq !== loadSeq) { closeModal(); return; }
         const v = box.querySelector("#dsAtDesc").value.trim();
         const pend = ops.find((o) => o.op === "add" && o.tmpKey === a.key);
         if (pend) pend.description = v;
@@ -564,7 +579,10 @@
     async function delSel() {
       const a = selected();
       if (!a || a.pageIndex != null) return;
+      const p = state.path;
+      const loadSeq = documentLoadSeq;
       if (!a.pending && !(await confirmModal(t("ds.atDelTitle"), t("ds.atDelMsg", { name: a.fileName }), t("ds.atDelete")))) return;
+      if (state.path !== p || documentLoadSeq !== loadSeq) return;
       if (a.pending) ops = ops.filter((o) => o.tmpKey !== a.key);
       else {
         ops = ops.filter((o) => !(o.op === "describe" && o.key === a.key));
@@ -575,18 +593,24 @@
     }
     async function commit() {
       if (!dirty() || !state.path) return;
+      const p = state.path;
+      const loadSeq = documentLoadSeq;
       const out = await invoke("pick_save_pdf");
-      if (!out) return;
+      if (!out || state.path !== p || documentLoadSeq !== loadSeq) return;
       const payload = ops.map((o) => o.op === "add" ? { op: "add", path: o.path, name: o.name, description: o.description } : o);
       try {
-        await invoke("attach_apply", { input: state.path, ops: payload, output: out });
+        await invoke("attach_apply", { input: p, ops: payload, output: out });
+        if (state.path !== p || documentLoadSeq !== loadSeq) return;
         ops = [];
         await loadDocument(out);
         status(t("ds.atCommitted", { file: shortName(out) }));
       } catch (e) { status(t("ds.err", { e })); }
     }
     async function discard() {
+      const p = state.path;
+      const loadSeq = documentLoadSeq;
       if (!(await confirmModal(t("ds.atDiscardTitle"), t("ds.atDiscardMsg"), t("ds.atDiscard")))) return;
+      if (state.path !== p || documentLoadSeq !== loadSeq) return;
       ops = [];
       sel = null;
       render();
@@ -609,7 +633,7 @@
         if (e.key === "Enter") { e.preventDefault(); openSel(); }
         else if (e.key === "Delete") { e.preventDefault(); delSel(); }
       });
-      $("tabAttach").addEventListener("click", () => { if (loadedFor !== state.path) reload(); else render(); });
+      $("tabAttach").addEventListener("click", () => { if (loadedFor !== state.path || loadedSeq !== documentLoadSeq) reload(); else render(); });
     }
     return { reload, render, bind, dirty, get count() { return ops.length; } };
   })();
