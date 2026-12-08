@@ -77,8 +77,22 @@ jobs:
       # khi đang giữ lock sẽ poison mutex làm mọi test song song chết oan.
       # FOFREEXIT_QPDF_PATH: test chạy với cwd = thư mục crate nên không tự
       # thấy qpdf/ ở root repo (test form/qpdf cần).
+      # --no-fail-fast + chú thích ::error:: theo từng test hỏng: log CI cần đăng nhập mới
+      # đọc được, còn annotation thì ai cũng đọc được qua API.
       - name: Run engine tests
-        run: cargo test -p ff-engine -- --test-threads=1
+        shell: pwsh
+        run: |
+          cargo test -p ff-engine --no-fail-fast -- --test-threads=1 2>&1 | Tee-Object -FilePath engine-test.log
+          $code = $LASTEXITCODE
+          $blocks = Select-String -Path engine-test.log -Pattern '^---- (.+) stdout ----$' -Context 0,8
+          foreach ($m in $blocks) {
+            $name = $m.Matches[0].Groups[1].Value
+            $body = (($m.Context.PostContext | Where-Object { $_ -notmatch '^\s*$' }) -join ' | ')
+            if ($body.Length -gt 700) { $body = $body.Substring(0, 700) }
+            $body = $body -replace '[\r\n%]', ' '
+            Write-Output "::error title=Engine test FAILED: $name::$body"
+          }
+          exit $code
         env:
           FOFREEXIT_QPDF_PATH: ${{ github.workspace }}\qpdf\bin\qpdf.exe
 
