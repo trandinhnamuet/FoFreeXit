@@ -14,6 +14,42 @@ function block(marker) {
 const sourceHelpers = "const docSource = () => ({ path: state.path, seq: documentLoadSeq });\n"
   + "const sourceCurrent = (s) => state.path === s.path && documentLoadSeq === s.seq;\n";
 
+test("page translation ignores text returned after another PDF opens", async () => {
+  let finishText;
+  let accept;
+  let sent = 0;
+  const state = { path: "old.pdf", current: 0, pages: [{}] };
+  const box = { querySelector: (selector) => {
+    if (selector === "#aiTrOk") return { addEventListener: (_event, fn) => { accept = fn; } };
+    if (selector === "#aiTrCancel") return { addEventListener() {} };
+    if (selector === "#aiTrLang") return { value: "vi" };
+    if (selector === "input[name=aiTrScope]:checked") return { value: "page" };
+    return null;
+  } };
+  const context = {
+    state,
+    AI: { settings: { language: "en" }, lastSel: null },
+    I18N: { lang: "en" },
+    TRANSLATE_LANGS: ["vi", "en"],
+    LANG_NAME_EN: { vi: "Vietnamese" },
+    currentSelection: () => null,
+    ensureReady: () => true,
+    openModal: () => box,
+    closeModal() {},
+    t: (key) => key,
+    esc: (text) => text,
+    send: () => { sent++; },
+    invoke: () => new Promise((resolve) => { finishText = resolve; }),
+  };
+  runInNewContext("let documentLoadSeq = 0;\n" + sourceHelpers + block("  async function openTranslate() {"), context);
+  await context.openTranslate();
+  const translating = accept();
+  state.path = "new.pdf";
+  finishText("Old page text");
+  await translating;
+  assert.equal(sent, 0);
+});
+
 test("document translation stops after the source PDF changes while pages load", async () => {
   let finishPages;
   let aiRequests = 0;
