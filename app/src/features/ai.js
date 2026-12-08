@@ -476,6 +476,9 @@
     opts = opts || {};
     if (!AI.settings) await loadSettings();
     if (!ensureReady() || AI.busy) return null;
+    const docPath = state.path;
+    const docLoadSeq = documentLoadSeq;
+    const sameDocument = () => state.path === docPath && documentLoadSeq === docLoadSeq;
     openPanel(true);
     const snapshot = AI.messages.length;
     AI.messages.push({ role: "user", content: prompt });
@@ -501,9 +504,14 @@
         if (res.stopReason === "max_tokens" && res.content.some((c) => c.type === "tool_use")) { b.error(t("ai.truncated")); break; }
         AI.messages.push({ role: "assistant", content: res.content });
         if (res.stopReason === "tool_use") {
+          if (!sameDocument()) { b.error(t("ai.stopped")); break; }
           const uses = res.content.filter((c) => c.type === "tool_use");
           const results = [];
-          for (const u of uses) results.push(await runTool(u, res.invalidToolInputs || {}, b));
+          for (const u of uses) {
+            if (!sameDocument()) break;
+            results.push(await runTool(u, res.invalidToolInputs || {}, b));
+          }
+          if (!sameDocument()) { b.error(t("ai.stopped")); break; }
           AI.messages.push({ role: "user", content: results });
           b.newSegment();
           b.status(t("ai.status.thinking"));

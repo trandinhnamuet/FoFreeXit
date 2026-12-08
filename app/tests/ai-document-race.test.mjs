@@ -10,6 +10,13 @@ const closing = /\r?\n  }\r?\n\r?\n/.exec(source.slice(start));
 assert.ok(start >= 0 && closing, "AI redaction function must exist");
 const functionSource = source.slice(start, start + closing.index + closing[0].indexOf("}") + 1);
 
+function extractBlock(marker) {
+  const at = source.indexOf(marker);
+  const end = /\r?\n  }\r?\n\r?\n/.exec(source.slice(at));
+  assert.ok(at >= 0 && end, `${marker} must exist`);
+  return source.slice(at, at + end.index + end[0].indexOf("}") + 1);
+}
+
 test("AI redaction ignores search results from a document that was replaced", async () => {
   let resolveSearch;
   const state = { path: "old.pdf", redactMarks: [] };
@@ -24,4 +31,32 @@ test("AI redaction ignores search results from a document that was replaced", as
   const result = await marking;
   assert.equal(result.added, 0);
   assert.equal(state.redactMarks.length, 0);
+});
+
+test("AI cannot run tools on a document opened after the request began", async () => {
+  let resolveRequest;
+  let toolCalls = 0;
+  const state = { path: "old.pdf" };
+  const bubble = { text: "", status() {}, append() {}, error() {}, done() {} };
+  const context = {
+    state,
+    AI: { settings: {}, busy: false, messages: [] },
+    MAX_TOOL_STEPS: 1,
+    ensureReady: () => true,
+    openPanel() {},
+    addUserBubble() {},
+    addAssistantBubble: () => bubble,
+    setBusy() {},
+    docsForRequest: () => [],
+    aiRequest: () => new Promise((resolve) => { resolveRequest = resolve; }),
+    coverageNote() {},
+    runTool: () => { toolCalls++; },
+    t: (key) => key,
+  };
+  runInNewContext("let documentLoadSeq = 0;\n" + extractBlock("  async function send(prompt, display, opts) {"), context);
+  const sending = context.send("summarize", "summarize", {});
+  state.path = "new.pdf";
+  resolveRequest({ stopReason: "tool_use", content: [{ type: "tool_use", id: "1", name: "delete_pages" }], docs: [] });
+  await sending;
+  assert.equal(toolCalls, 0);
 });
