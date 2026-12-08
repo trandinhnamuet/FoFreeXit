@@ -183,7 +183,7 @@
         if (url) img.src = url;
         err.textContent = "";
       } catch (e) {
-        if (my === seq) err.textContent = String(e);
+        if (my === seq) err.textContent = I18N.trErr(String(e));
       } finally {
         if (my === seq) busy.style.visibility = "hidden";
       }

@@ -1304,7 +1304,9 @@
         updateAnnotCount();
         buildComments();
       })
-      .catch((e) => { $("status").textContent = t("annx.listErr", { e }); });
+      .catch((e) => {
+        if (seq === X.loadSeq && state.path === path) $("status").textContent = t("annx.listErr", { e });
+      });
   }
 
   function markupDto(s) {

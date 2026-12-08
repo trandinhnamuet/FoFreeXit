@@ -6,6 +6,7 @@ I18N.addErrorRules("en", [
   // Lỗi PDFium/IO đã "humanize" ở engine (giữ từ khoá gốc trong ngoặc).
   [/tệp được bảo vệ bằng mật khẩu hoặc mật khẩu không đúng/g, "the file is password-protected or the password is wrong"],
   [/tệp PDF hỏng hoặc không đúng định dạng/g, "the PDF file is damaged or not a valid PDF"],
+  [/tệp không phải PDF hợp lệ hoặc hỏng nặng, không khôi phục được/g, "this is not a valid PDF file, or it is too damaged to recover"],
   [/tệp dùng kiểu mã hoá không được hỗ trợ/g, "the file uses an unsupported encryption method"],
   [/không có quyền truy cập tệp \(tệp đang mở ở ứng dụng khác\?\)/g, "access denied (is the file open in another application?)"],
   [/số trang không hợp lệ/g, "invalid page number"],
@@ -79,7 +80,13 @@ I18N.addErrorRules("en", [
   [/thiếu định dạng số Bates/g, "the Bates number format is missing"],
   [/chuỗi hành động chưa có bước nào/g, "the action sequence has no steps"],
   [/chỉ được 1 bước Mã hoá hoặc Chuyển đổi, đặt ở cuối/g, "only one Encrypt or Convert step is allowed, and it must be last"],
+  [/bước "([^"]+)" phải đứng cuối chuỗi hành động/g, 'step "$1" must be the last step'],
   [/phải đứng cuối chuỗi hành động/g, "must be the last step"],
+  [/không lấy được trang (\d+)/g, "cannot get page $1"],
+  [/biểu thức chính quy không hợp lệ/g, "invalid regular expression"],
+  [/không đọc được ảnh/g, "cannot read image"],
+  [/lỗi OCR:\s*/g, "OCR error: "],
+  [/định dạng xuất không hỗ trợ/g, "unsupported export format"],
   [/liên kết phải có trang đích hoặc URL/g, "a link needs a target page or URL"],
   [/vùng liên kết quá nhỏ/g, "the link area is too small"],
   [/tài liệu không có bookmark cấp cao nhất trỏ tới trang nào/g, "the document has no top-level bookmarks that point to a page"],
@@ -103,4 +110,20 @@ I18N.addErrorRules("en", [
   [/trình duyệt chạy quá lâu khi chuyển trang web \(quá thời gian chờ\)/g, "the browser took too long to convert the web page (timed out)"],
   [/trình duyệt không tạo được PDF từ (\S+) \(trang không tải được hoặc không tồn tại\)\./g, "the browser could not create a PDF from $1 (the page could not be loaded or does not exist)."],
   [/đã huỷ/g, "cancelled"],
+  // Tiền tố "trang N:" + tên lỗi thô (lỗi chưa qua humanize ở engine).
+  [/^trang (\d+): /g, "page $1: "],
+  [/(?<!\()PageIndexOutOfBounds/g, "invalid page number (PageIndexOutOfBounds)"],
+]);
+
+// Giao diện VI: lỗi hệ điều hành (Rust std::io) luôn bằng tiếng Anh → dịch.
+I18N.addErrorRules("vi", [
+  [/The system cannot find the path specified\.?/g, "Không tìm thấy đường dẫn."],
+  [/The system cannot find the file specified\.?/g, "Không tìm thấy tệp."],
+  [/Access is denied\.?/g, "Không có quyền truy cập (tệp/thư mục bị khoá hoặc chỉ đọc)."],
+  [/The process cannot access the file because it is being used by another process\.?/g,
+    "Tệp đang được ứng dụng khác sử dụng."],
+  [/There is not enough space on the disk\.?/g, "Ổ đĩa không đủ dung lượng."],
+  [/The filename, directory name, or volume label syntax is incorrect\.?/g, "Tên tệp hoặc đường dẫn không hợp lệ."],
+  [/The image format could not be determined/g, "không nhận ra định dạng ảnh"],
+  [/(?<!\()PageIndexOutOfBounds/g, "số trang không hợp lệ (PageIndexOutOfBounds)"],
 ]);

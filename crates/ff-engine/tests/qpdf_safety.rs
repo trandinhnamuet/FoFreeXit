@@ -77,6 +77,15 @@ fn ensure_openable_passes_through_file_that_already_opens() {
 }
 
 #[test]
+fn non_pdf_file_reports_clear_error() {
+    let pdf = pdfium();
+    let input = tmp("ff_not_a_pdf.pdf");
+    std::fs::write(&input, b"not a PDF").unwrap();
+    let err = ff_engine::ensure_openable(&pdf, &input, None).unwrap_err();
+    assert!(err.to_string().contains("tệp không phải PDF hợp lệ"), "{err}");
+}
+
+#[test]
 fn encrypted_fixture_requires_correct_password() {
     let pdf = pdfium();
     let input = workspace_root().join("corpus").join("encrypted.pdf");

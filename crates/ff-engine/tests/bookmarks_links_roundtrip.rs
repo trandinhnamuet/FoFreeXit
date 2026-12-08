@@ -125,6 +125,17 @@ fn outline_roundtrip_nested_vietnamese_order_dest_style() {
     let back = ff_engine::get_outline(&output).expect("get_outline");
     assert_eq!(back, tree, "đọc lại phải y hệt cây đã ghi");
 
+    let flat = ff_engine::outline(&pdfium(), &output, None).expect("PDFium outline");
+    let titles_and_levels: Vec<_> = flat.iter().map(|item| (item.title.as_str(), item.level)).collect();
+    assert_eq!(titles_and_levels, vec![
+        ("Chương 1: Giới thiệu", 0),
+        ("Mục 1.1 Tổng quan", 1),
+        ("Mục 1.2 (Fit)", 1),
+        ("Chương 2 — Kết luận", 0),
+        ("Phụ lục ư ơ đ Ạ", 1),
+        ("Plain ASCII (with parens)", 0),
+    ]);
+
     // /Count đúng spec: gốc = 3 nút cấp 1 + 2 con hiển thị của nút đang mở.
     let doc = Document::load(&output).unwrap();
     let root = doc.catalog().unwrap().get(b"Outlines").unwrap().as_reference().unwrap();

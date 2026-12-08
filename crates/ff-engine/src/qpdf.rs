@@ -83,6 +83,13 @@ fn run_qpdf(args: &[&str]) -> Result<(), EngineError> {
             if stderr.contains("invalid password") {
                 return Err(EngineError::Pdfium("sai mật khẩu (invalid password)".into()));
             }
+            // Không có header PDF / không dựng lại được trailer → không phải PDF
+            // (vd mở nhầm .txt/.docx đổi đuôi) — câu dễ hiểu thay cho log qpdf.
+            if stderr.contains("can't find PDF header") || stderr.contains("unable to find trailer dictionary") {
+                return Err(EngineError::Pdfium(
+                    "tệp không phải PDF hợp lệ hoặc hỏng nặng, không khôi phục được (not a PDF)".into(),
+                ));
+            }
             // Dòng lỗi cuối của qpdf, bỏ tiền tố "qpdf: <đường dẫn>: " và mã thoát.
             let last = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
             let last = last.strip_prefix("qpdf: ").unwrap_or(last);

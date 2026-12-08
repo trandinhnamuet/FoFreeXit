@@ -165,18 +165,22 @@ pub fn outline(
 }
 
 fn outline_of(document: &PdfDocument) -> Vec<OutlineItem> {
-    let mut items = Vec::new();
-    for bookmark in document.bookmarks().iter() {
-        let title = bookmark.title().unwrap_or_default();
-        let page_index = bookmark
-            .destination()
-            .and_then(|dest| dest.page_index().ok())
-            .map(|idx| idx as u16);
-        items.push(OutlineItem {
-            title,
-            page_index,
-            level: 0,
-        });
+    // Duyệt cây theo first_child/next_sibling để có ĐỘ SÂU thật (trước đây mọi
+    // mục level 0 → mục lục lồng nhau hiện phẳng). Giới hạn số mục/độ sâu
+    // chống vòng lặp ở tệp outline hỏng.
+    fn walk(node: Option<PdfBookmark>, level: u32, items: &mut Vec<OutlineItem>) {
+        let mut cur = node;
+        while let Some(bm) = cur {
+            if items.len() >= 100_000 || level > 64 {
+                return;
+            }
+            let page_index = bm.destination().and_then(|d| d.page_index().ok()).map(|i| i as u16);
+            items.push(OutlineItem { title: bm.title().unwrap_or_default(), page_index, level });
+            walk(bm.first_child(), level + 1, items);
+            cur = bm.next_sibling();
+        }
     }
+    let mut items = Vec::new();
+    walk(document.bookmarks().root(), 0, &mut items);
     items
 }
