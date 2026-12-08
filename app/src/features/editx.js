@@ -553,15 +553,19 @@
   async function extractImage() {
     const one = items()[0];
     if (!one || one.kind !== "image") return;
+    const base = state.editBase;
+    const page = state.editPage;
+    const loadSeq = documentLoadSeq;
+    const current = () => state.editBase === base && state.editPage === page && documentLoadSeq === loadSeq;
     const out = await invoke("pick_save_as", { ext: "png", name: "image.png" });
-    if (!out) return;
+    if (!out || !current()) return;
     try {
       const [w, h] = await invoke("editx_extract_image", {
-        path: state.editBase, page: state.editPage, index: one.rep, output: out, password: null,
+        path: base, page, index: one.rep, output: out, password: null,
       });
-      say(t("editx.extracted", { w, h, file: shortName(out) }));
+      if (current()) say(t("editx.extracted", { w, h, file: shortName(out) }));
     } catch (e) {
-      say(t("editx.errExtract", { e }));
+      if (current()) say(t("editx.errExtract", { e }));
     }
   }
 
@@ -735,12 +739,16 @@
   async function paste() {
     const clip = X.clip;
     if (!clip) return;
-    const same = clip.page === state.editPage;
+    const base = state.editBase;
+    const page = state.editPage;
+    const loadSeq = documentLoadSeq;
+    const same = clip.page === page;
     let src = state.editObjects;
     if (!same) {
-      try { src = await invoke("edit_list_objects", { path: state.editBase, page: clip.page, password: null }); }
+      try { src = await invoke("edit_list_objects", { path: base, page: clip.page, password: null }); }
       catch (_) { src = []; }
     }
+    if (state.editBase !== base || state.editPage !== page || documentLoadSeq !== loadSeq || X.clip !== clip) return;
     clip.n += 1;
     const off = same ? 10 * clip.n : 0; // cùng trang: lệch chéo mỗi lần dán (như Foxit)
     const ops = [];
