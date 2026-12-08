@@ -637,25 +637,30 @@
   }
   /// Xác nhận (nói rõ sẽ làm gì) → nếu sẽ mở tệp kết quả: hỏi bỏ thay đổi chưa
   /// lưu → chọn nơi lưu. `pick`: "pdf" | "dir" | {ext, name}. null = đã huỷ.
-  async function confirmAndPick(title, message, okLabel, pick, loads) {
-    if (!(await confirmModal(title, message, okLabel))) return null;
+  const docSource = () => ({ path: state.path, seq: documentLoadSeq });
+  const sourceCurrent = (source) => state.path === source.path && documentLoadSeq === source.seq;
+  async function confirmAndPick(title, message, okLabel, pick, loads, source) {
+    if (!sourceCurrent(source)) return null;
+    if (!(await confirmModal(title, message, okLabel)) || !sourceCurrent(source)) return null;
     if (loads && window.Shell && !Shell.confirmDiscardChanges()) return null;
     const out = pick && pick.ext
       ? await invoke("pick_save_as", { ext: pick.ext, name: pick.name })
       : pick === "dir" ? await invoke("pick_dir") : await invoke("pick_save_pdf");
-    return out || null;
+    return sourceCurrent(source) ? out || null : null;
   }
   async function openResult(out) {
     AI.keepThread = true;
-    try { await loadDocument(out); } finally { AI.keepThread = false; }
+    try { return await loadDocument(out) === "ok"; } finally { AI.keepThread = false; }
   }
   async function applyPlan(mutate, title, message, okLabel) {
-    const out = await confirmAndPick(title, message, okLabel, "pdf", true);
+    const source = docSource();
+    const out = await confirmAndPick(title, message, okLabel, "pdf", true, source);
     if (!out) return null;
-    let plan = await invoke("organize_identity_plan", { path: state.path, password: null });
+    let plan = await invoke("organize_identity_plan", { path: source.path, password: null });
+    if (!sourceCurrent(source)) return null;
     plan = mutate(plan);
-    await invoke("organize_apply", { mainInput: state.path, plan, output: out, password: null });
-    await openResult(out);
+    await invoke("organize_apply", { mainInput: source.path, plan, output: out, password: null });
+    if (!sourceCurrent(source) || !await openResult(out)) return null;
     return out;
   }
 
@@ -699,14 +704,17 @@
     },
     async extract_pages({ pages }) {
       needDoc();
+      const source = docSource();
       const idx = pagesOf(pages);
-      const out = await confirmAndPick(t("ai.cfm.extractTitle"), t("ai.cfm.extract", { pages: ranges(idx), name: docName() }), t("ai.cfm.saveAs"), "pdf", false);
+      const out = await confirmAndPick(t("ai.cfm.extractTitle"), t("ai.cfm.extract", { pages: ranges(idx), name: docName() }), t("ai.cfm.saveAs"), "pdf", false, source);
       if (!out) return { cancelled: true };
-      await invoke("organize_extract", { input: state.path, pages: idx, output: out, password: null });
+      await invoke("organize_extract", { input: source.path, pages: idx, output: out, password: null });
+      if (!sourceCurrent(source)) return { cancelled: true };
       return { text: `Extracted pages ${ranges(idx)} into ${shortName(out)}. The open document is unchanged.`, label: t("ai.tool.savedTo", { name: shortName(out) }) };
     },
     async add_watermark({ text, pages, font_size, rotation, opacity, color }) {
       needDoc();
+      const source = docSource();
       if (!text.trim()) throw fail(t("ai.tool.emptyText"));
       const idx = pages ? pagesOf(pages) : [];
       const [r, g, bl] = hexColor(color, [200, 0, 0]);
@@ -717,14 +725,15 @@
         anchor: "center", pages: idx,
       };
       const out = await confirmAndPick(t("ai.cfm.wmTitle"),
-        t("ai.cfm.wm", { text, pages: idx.length ? ranges(idx) : t("ai.allPages"), name: docName() }), t("ai.cfm.saveAs"), "pdf", true);
+        t("ai.cfm.wm", { text, pages: idx.length ? ranges(idx) : t("ai.allPages"), name: docName() }), t("ai.cfm.saveAs"), "pdf", true, source);
       if (!out) return { cancelled: true };
-      await invoke("pagex_stamp_add", { input: state.path, kind: "watermark", spec, output: out, password: null });
-      await openResult(out);
+      await invoke("pagex_stamp_add", { input: source.path, kind: "watermark", spec, output: out, password: null });
+      if (!sourceCurrent(source) || !await openResult(out)) return { cancelled: true };
       return { text: `Added watermark "${text}" and saved as ${shortName(out)}; the app now shows the new file.`, label: t("ai.tool.savedTo", { name: shortName(out) }) };
     },
     async add_header_footer({ header, footer, page_numbers, pages, font_size }) {
       needDoc();
+      const source = docSource();
       if (!header && !footer && !page_numbers) throw fail(t("ai.tool.emptyText"));
       const idx = pages ? pagesOf(pages) : [];
       const spec = {
@@ -734,36 +743,41 @@
       };
       const what = [header ? t("ai.cfm.hfHeader", { v: header }) : "", footer ? t("ai.cfm.hfFooter", { v: footer }) : "", page_numbers ? t("ai.cfm.hfNumbers") : ""].filter(Boolean).join("; ");
       const out = await confirmAndPick(t("ai.cfm.hfTitle"),
-        t("ai.cfm.hf", { what, pages: idx.length ? ranges(idx) : t("ai.allPages"), name: docName() }), t("ai.cfm.saveAs"), "pdf", true);
+        t("ai.cfm.hf", { what, pages: idx.length ? ranges(idx) : t("ai.allPages"), name: docName() }), t("ai.cfm.saveAs"), "pdf", true, source);
       if (!out) return { cancelled: true };
-      await invoke("pagex_hf_add", { input: state.path, spec, output: out, password: null });
-      await openResult(out);
+      await invoke("pagex_hf_add", { input: source.path, spec, output: out, password: null });
+      if (!sourceCurrent(source) || !await openResult(out)) return { cancelled: true };
       return { text: `Added header/footer and saved as ${shortName(out)}; the app now shows the new file.`, label: t("ai.tool.savedTo", { name: shortName(out) }) };
     },
     async export_document({ format }) {
       needDoc();
+      const source = docSource();
       if (!["docx", "txt", "png"].includes(format)) throw fail(t("ai.tool.badFormat"));
       const base = docName().replace(/\.pdf$/i, "");
       const pick = format === "png" ? "dir" : { ext: format, name: `${base}.${format}` };
-      const out = await confirmAndPick(t("ai.cfm.exportTitle"), t("ai.cfm.export", { fmt: format.toUpperCase(), name: docName() }), t("ai.cfm.choose"), pick, false);
+      const out = await confirmAndPick(t("ai.cfm.exportTitle"), t("ai.cfm.export", { fmt: format.toUpperCase(), name: docName() }), t("ai.cfm.choose"), pick, false, source);
       if (!out) return { cancelled: true };
-      if (format === "docx") await invoke("convert_docx", { input: state.path, output: out });
-      else if (format === "txt") await invoke("convert_txt", { input: state.path, output: out });
+      if (format === "docx") await invoke("convert_docx", { input: source.path, output: out });
+      else if (format === "txt") await invoke("convert_txt", { input: source.path, output: out });
       else {
-        const files = await invoke("convert_images", { input: state.path, outDir: out, dpi: 150 });
+        const files = await invoke("convert_images", { input: source.path, outDir: out, dpi: 150 });
+        if (!sourceCurrent(source)) return { cancelled: true };
         return { text: `Exported ${files.length} PNG images to ${out}.`, label: t("ai.tool.savedTo", { name: out }) };
       }
+      if (!sourceCurrent(source)) return { cancelled: true };
       return { text: `Exported to ${shortName(out)}.`, label: t("ai.tool.savedTo", { name: shortName(out) }) };
     },
     async run_ocr({ language }) {
       needDoc();
+      const source = docSource();
       const st = await invoke("convert_tools_status").catch(() => ({ tesseract: true }));
+      if (!sourceCurrent(source)) return { cancelled: true };
       if (!st.tesseract) throw fail(t("ai.tool.noTesseract"));
       const lang = ["vie+eng", "vie", "eng"].includes(language) ? language : "vie+eng";
-      const out = await confirmAndPick(t("ai.cfm.ocrTitle"), t("ai.cfm.ocr", { lang, name: docName(), n: state.pages.length }), t("ai.cfm.saveAs"), "pdf", true);
+      const out = await confirmAndPick(t("ai.cfm.ocrTitle"), t("ai.cfm.ocr", { lang, name: docName(), n: state.pages.length }), t("ai.cfm.saveAs"), "pdf", true, source);
       if (!out) return { cancelled: true };
-      const words = await invoke("ocr_run", { input: state.path, lang, output: out });
-      await openResult(out);
+      const words = await invoke("ocr_run", { input: source.path, lang, output: out });
+      if (!sourceCurrent(source) || !await openResult(out)) return { cancelled: true };
       return { text: `OCR recognized ${words} words; saved as ${shortName(out)} and opened it.`, label: t("ai.tool.savedTo", { name: shortName(out) }) };
     },
     async mark_redactions({ texts }) {
