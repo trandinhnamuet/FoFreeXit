@@ -76,3 +76,80 @@ test("a confirmation for an old PDF cannot open a page mark dialog on a new PDF"
   await opening;
   assert.equal(opened, 0);
 });
+
+test("Bates preview cannot open after its source PDF changes", async () => {
+  const state = { path: "old.pdf", origPath: "old.pdf" };
+  let finishBase;
+  let previews = 0;
+  const fields = new Map();
+  const q = (selector) => {
+    if (!fields.has(selector)) fields.set(selector, { innerHTML: "", style: {}, addEventListener() {} });
+    return fields.get(selector);
+  };
+  const context = {
+    state,
+    BATES_DEF: {},
+    SLOTS: [["left", "left"]],
+    loadPrefs: () => ({ color: [0, 0, 0], nameSuffix: "" }),
+    t: (key) => key,
+    shortName: String,
+    escapeHtml: String,
+    textAndMarginSection: () => "",
+    previewPane: () => "",
+    openModal: () => ({ querySelector: q }),
+    closeModal() {},
+    bindUnit() {}, bindColor() {}, applyIcons() {}, applyI18n() {},
+    baseInput: () => new Promise((resolve) => { finishBase = resolve; }),
+    livePreview: () => { previews++; },
+  };
+  const code = block("  async function openBatesDialog(update) {", "  // ---------- Gỡ");
+  runInNewContext("let documentLoadSeq = 0;\n" + code, context);
+  const opening = context.openBatesDialog(false);
+  state.path = "new.pdf";
+  finishBase({ path: "old.pdf", pageCount: 1 });
+  await opening;
+  assert.equal(previews, 0);
+});
+
+test("Bates save picker cannot apply numbering to a newly opened PDF", async () => {
+  const state = { path: "old.pdf", origPath: "old.pdf" };
+  const listeners = new Map();
+  const fields = new Map();
+  const q = (selector) => {
+    if (!fields.has(selector)) fields.set(selector, {
+      value: selector === "#pmSlot" ? "left" : selector === "#pmDigits" ? "6" : "1",
+      textContent: "", innerHTML: "", style: {}, checked: false,
+      addEventListener: (event, fn) => listeners.set(`${selector}:${event}`, fn),
+    });
+    return fields.get(selector);
+  };
+  let finishPicker;
+  const calls = [];
+  const context = {
+    state,
+    BATES_DEF: {}, SLOTS: [["left", "left"]],
+    loadPrefs: () => ({ color: [0, 0, 0], nameSuffix: "" }),
+    savePrefs() {},
+    t: (key) => key, shortName: String, escapeHtml: String,
+    textAndMarginSection: () => "", previewPane: () => "",
+    openModal: () => ({ querySelector: q }),
+    bindUnit() {}, bindColor() {}, applyIcons() {}, applyI18n() {},
+    baseInput: async () => ({ path: "old.pdf", pageCount: 1 }),
+    livePreview() {},
+    num: (_box, id) => Number(q(`#${id}`).value),
+    readTextAndMargins: () => ({}), textAndMarginPrefs: () => ({}),
+    closeModal() {},
+    invoke: (name) => {
+      calls.push(name);
+      if (name === "pick_save_pdf") return new Promise((resolve) => { finishPicker = resolve; });
+      assert.fail(`unexpected command ${name}`);
+    },
+  };
+  runInNewContext("let documentLoadSeq = 0;\n" + block("  async function openBatesDialog(update) {", "  // ---------- Gỡ"), context);
+  await context.openBatesDialog(false);
+  const applying = listeners.get("#pmOk:click")();
+  state.path = "new.pdf";
+  finishPicker("numbered.pdf");
+  await applying;
+  assert.deepEqual(calls, ["pick_save_pdf"]);
+});

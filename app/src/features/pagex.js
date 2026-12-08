@@ -550,6 +550,9 @@
     mt: 12.7, mb: 12.7, ml: 25.4, mr: 25.4, unit: "mm", nameSuffix: "_bates",
   };
   async function openBatesDialog(update) {
+    const docPath = state.path;
+    const docSeq = documentLoadSeq;
+    const current = () => state.path === docPath && documentLoadSeq === docSeq;
     const p = loadPrefs("bates", BATES_DEF);
     let color = p.color.slice();
     // Danh sách tệp: tài liệu đang mở (theo trạng thái đang xem) + các tệp thêm.
@@ -611,6 +614,7 @@
     });
     q("#pmAddFiles").addEventListener("click", async () => {
       const picked = await invoke("pagex_pick_pdfs");
+      if (!current()) return;
       for (const f of picked || []) if (!files.some((x) => !x.current && x.name === f)) files.push({ current: false, input: f, name: f });
       renderFiles();
       box.dispatchEvent(new Event("pm-change"));
@@ -636,21 +640,26 @@
     // Xem trước: tệp đầu danh sách (tài liệu đang mở dùng đúng trạng thái đang xem).
     let prevBase = null;
     async function previewInput() {
+      if (!current()) return null;
       const f = files[0];
       if (!f) return null;
-      if (f.current) { prevBase = prevBase || await baseInput(); return prevBase; }
+      if (f.current) { prevBase = prevBase || await baseInput(); return current() ? prevBase : null; }
       const meta = await invoke("open_document", { path: f.input });
+      if (!current()) return null;
       return { path: f.input, pageCount: meta.pageCount };
     }
     const first = await previewInput();
+    if (!current()) return;
     livePreview(box, first ? first.pageCount : 1, 0, async (page) => {
       const c = collect();
       if (c.error) throw c.error;
       const inp = await previewInput();
+      if (!inp) return null;
       return invoke("pagex_hf_preview", { input: inp.path, page: Math.min(page, inp.pageCount - 1), spec: c.spec, width: PREVIEW_W, password: null });
     });
     q("#pmCancel").addEventListener("click", closeModal);
     q("#pmOk").addEventListener("click", async () => {
+      if (!current()) { closeModal(); return; }
       const c = collect();
       if (c.error) { q("#pmErr").textContent = c.error; return; }
       savePrefs("bates", c.prefs);
@@ -658,10 +667,10 @@
       let output = null, outDir = null;
       if (onlyCurrent) {
         output = await invoke("pick_save_pdf");
-        if (!output) return;
+        if (!output || !current()) return;
       } else {
         outDir = await invoke("pick_dir");
-        if (!outDir) return;
+        if (!outDir || !current()) return;
       }
       const ok = q("#pmOk");
       ok.disabled = true;
@@ -669,18 +678,21 @@
       try {
         const jobs = [];
         for (const f of files) {
-          if (f.current) { const b = await baseInput(); jobs.push({ input: b.path, name: f.name }); }
+          if (!current()) return;
+          if (f.current) { const b = await baseInput(); if (!b || !current()) return; jobs.push({ input: b.path, name: f.name }); }
           else jobs.push({ input: f.input, name: f.name });
         }
         const ranges = await invoke("pagex_bates_add", { jobs, spec: c.spec, output, outDir, nameSuffix: c.prefs.nameSuffix || "" });
+        if (!current()) return;
         closeModal();
         const last = ranges[ranges.length - 1];
         const summary = t("pagex.bates.done", { n: ranges.length, first: ranges[0].first, last: last.last });
         if (onlyCurrent) {
-          await loadDocument(output);
+          if (await loadDocument(output) !== "ok") return;
         }
         status(summary);
       } catch (e) {
+        if (!current()) return;
         ok.disabled = false;
         q("#pmErr").textContent = t("pagex.err", { e });
         status("");

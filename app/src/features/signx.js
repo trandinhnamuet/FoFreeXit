@@ -632,7 +632,10 @@
   $("fsApply").addEventListener("click", fsApply);
   $("fsClear").addEventListener("click", async () => {
     if (!fs.items.length) return;
+    const path = state.path;
+    const loadSeq = documentLoadSeq;
     if (!(await confirmModal(t("sx.fsClearTitle"), t("sx.fsClearMsg", { n: fs.items.length }), t("sx.fsClear")))) return;
+    if (state.path !== path || documentLoadSeq !== loadSeq) return;
     fsSnapshot();
     fs.items = []; fs.sel = null;
     fsRenderAll();

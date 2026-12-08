@@ -82,3 +82,28 @@ test("signature verification from an earlier load of the same PDF is ignored", a
   await verifying;
   assert.equal(dialogs, 0);
 });
+
+test("fill and sign clear confirmation cannot erase marks on a new PDF", async () => {
+  const state = { path: "old.pdf" };
+  const fs = { items: [{ kind: "text" }], sel: 1 };
+  let finishConfirm;
+  let onClick;
+  let snapshots = 0;
+  const context = {
+    state, fs,
+    $: () => ({ addEventListener: (_event, fn) => { onClick = fn; } }),
+    t: (key) => key,
+    confirmModal: () => new Promise((resolve) => { finishConfirm = resolve; }),
+    fsSnapshot: () => { snapshots++; },
+  };
+  const start = source.indexOf('  $("fsClear").addEventListener("click", async () => {');
+  const end = source.indexOf("\n  });", start);
+  assert.ok(start >= 0 && end > start);
+  runInNewContext("let documentLoadSeq = 0;\n" + source.slice(start, end + "\n  });".length), context);
+  const clearing = onClick();
+  state.path = "new.pdf";
+  finishConfirm(true);
+  await clearing;
+  assert.equal(fs.items.length, 1);
+  assert.equal(snapshots, 0);
+});
